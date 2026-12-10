@@ -695,7 +695,7 @@ def check_no_class(d):
             continue
         out.append(od.Finding(
             "W-NOCLASS", e["line"],
-            "%s is %s with no `**Class:**` line and no the human priority choice, so the work queue "
+            "%s is %s with no `**Class:**` line and no priority chosen by the human, so the work queue "
             "counts it as C" % (e["id"], od.status_of(e["body"])),
             "add `**Class:** B|C|D - <reason>` under the Status line (A is only the human's NOW)"))
     return out

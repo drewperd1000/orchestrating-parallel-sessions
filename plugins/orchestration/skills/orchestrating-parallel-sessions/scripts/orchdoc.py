@@ -13696,7 +13696,7 @@ def resolve_reader_mode_refusal(args):
     if not used or not not_reader_caller():
         return None
     return ("resolve %s is the OrchDoc Reader's Done, Override and Undo buttons and signs "
-            "the human's name (the human (Reader), ticked by the human at close), so it runs only when the human "
+            "the human's name on the entry, so it runs only when the human "
             "presses a button in the Reader, never from a session or a lane. Nothing "
             "was written. %s" % (" ".join(used), RESOLVE_HAND_EDIT))
 
@@ -19773,7 +19773,7 @@ def main():
                    help="READER ONLY: the Reader's Undo, the `undo` a first call returned")
     r.add_argument("--close-boxes", dest="close_boxes", choices=("finish", "override"),
                    help="READER ONLY, with --json: close over open boxes. finish = tick each "
-                        "one as done at close; override = leave them open and record a **the human override:** line")
+                        "one as done at close; override = leave them open and record an **Override:** line")
 
     tb = sub.add_parser("tick-box",
                         help="tick ONE open box of a to-do (T) entry, named by its text, and "

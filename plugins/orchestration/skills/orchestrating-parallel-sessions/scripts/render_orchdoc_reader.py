@@ -5896,7 +5896,7 @@ function mkOverride(e,r,why,j){
   var r2=document.createElement("div"); r2.className="mk-row";
   var ob=document.createElement("button"); ob.type="button"; ob.className="nbtn";
   ob.setAttribute("data-mk-close","override"); ob.disabled=true; ob.textContent="Override & close";
-  ob.title="Mark "+r.id+" "+mkWord(r.choice)+" with the boxes left open; a human override line names them.";
+  ob.title="Mark "+r.id+" "+mkWord(r.choice)+" with the boxes left open; an Override line names them.";
   var cn=document.createElement("button"); cn.type="button"; cn.className="nbtn";
   cn.setAttribute("data-mk-ovcancel","1"); cn.textContent="Cancel";
   r2.appendChild(ob); r2.appendChild(cn); d.appendChild(r2);

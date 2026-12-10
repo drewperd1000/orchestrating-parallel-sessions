@@ -260,8 +260,8 @@ def _do(lines, eid, op):
     return orchdoc._move_to_completed(lines, eid, status, "", allow_open=(close == "override"))
 
 
-FINISH_TAG = " (ticked by the human at close, %s PT)"
-OVERRIDE_FIELD = "**the human override:**"
+FINISH_TAG = " (ticked by the human at close, %s)"
+OVERRIDE_FIELD = "**Override:**"
 BOX_QUOTE_MAX = 300
 
 
@@ -317,7 +317,7 @@ def _write_override_line(lines, e, at):
     at_line = t
     while at_line > s + 1 and not lines[at_line - 1].strip():
         at_line -= 1
-    lines[at_line:at_line] = ["", "%s closed at %s PT %s." % (OVERRIDE_FIELD, at, what)]
+    lines[at_line:at_line] = ["", "%s closed at %s %s." % (OVERRIDE_FIELD, at, what)]
 
 
 def _drop_empty_section(lines, name):
