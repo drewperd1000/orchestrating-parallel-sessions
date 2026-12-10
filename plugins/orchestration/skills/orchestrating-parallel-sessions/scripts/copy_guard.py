@@ -266,16 +266,86 @@ def local_source(ref):
     return r
 
 
+#: The built-in cases `selftest` runs, one or two for each rule in the module docstring:
+#: (what the case shows, the text, the verb set, (verb, ref, exempt) of its one hit or None).
+SELFTEST_CASES = (
+    ("an instruction to paste text kept in a file is a hit",
+     "Paste the prompt in `prompts/lane.md` into a new session.", VERBS_ALL,
+     ("Paste", "prompts/lane.md", None)),
+    ("a text file served on this computer is a hit",
+     "Copy the command from http://127.0.0.1:8790/scripts/run.txt now.", VERBS_ALL,
+     ("Copy", "http://127.0.0.1:8790/scripts/run.txt", None)),
+    ("the ready form is a hit",
+     "Prompt written and ready to paste: prompts/lane.md", VERBS_ALL,
+     ("ready to paste", "prompts/lane.md", None)),
+    ("a payload already shown in inline code is exempt",
+     "Run `python tool.py` from `prompts/lane.md`.", VERBS_ALL,
+     ("Run", "prompts/lane.md", "payload-in-code")),
+    ("a path that names a secret is exempt",
+     "Copy the value from `config/api_key.txt`.", VERBS_ALL,
+     ("Copy", "config/api_key.txt", "secret")),
+    ("a link to the Reader is not a hit",
+     "Paste the prompt from http://127.0.0.1:8787/#plate.", VERBS_ALL, None),
+    ("a noun or a report is not a hit",
+     "A full copy is saved at `notes/draft.md`.", VERBS_ALL, None),
+    ("a label or a count is not a hit",
+     "Run: 13 from `notes/draft.md`.", VERBS_ALL, None),
+    ("a picture is not a text file",
+     "Copy the card from `shots/card.png`.", VERBS_ALL, None),
+    ("the copy-only set does not read run",
+     "Run the steps in `notes/steps.md`.", VERBS_COPY, None),
+    ("the full set does",
+     "Run the steps in `notes/steps.md`.", VERBS_ALL, ("Run", "notes/steps.md", None)),
+    ("a fenced block is not prose",
+     "```text\n- Paste the prompt in `prompts/lane.md` into a new session.\n```", VERBS_ALL, None),
+)
+
+#: (ref, the file `local_source` names for it).
+SELFTEST_SOURCES = (
+    ("https://github.com/example/repo/blob/main/docs/guide.md", "docs/guide.md"),
+    ("https://raw.githubusercontent.com/example/repo/main/docs/guide.md?plain=1", "docs/guide.md"),
+    ("http://127.0.0.1:8787/file/docs%2Fguide.md", "docs/guide.md"),
+    ("file:///C:/notes/a.txt", "C:/notes/a.txt"),
+    ("notes/a.txt", "notes/a.txt"),
+)
+
+
+def selftest():
+    """`python copy_guard.py selftest`: run SELFTEST_CASES and SELFTEST_SOURCES. -> 0 when every
+    case holds; otherwise print each case that did not, then "selftest FAILED", and -> 1. Pure
+    text, like the detector: it reads no file and runs nothing."""
+    bad = []
+    for what, text, verbs, want in SELFTEST_CASES:
+        got = [(h["verb"], h["ref"], h["exempt"]) for h in copy_hits(prose_lines(text), verbs)]
+        if got != ([want] if want else []):
+            bad.append("%s: got %r" % (what, got))
+    for ref, want in SELFTEST_SOURCES:
+        got = local_source(ref)
+        if got != want:
+            bad.append("local_source(%r): got %r, wanted %r" % (ref, got, want))
+    total = len(SELFTEST_CASES) + len(SELFTEST_SOURCES)
+    for line in bad:
+        print("  [FAIL] %s" % line)
+    if bad:
+        print("copy_guard selftest FAILED: %d of %d case(s)" % (len(bad), total))
+        return 1
+    print("copy_guard selftest passed: %d case(s)" % total)
+    return 0
+
+
 if __name__ == "__main__":
     # `python copy_guard.py <file>`: print each hit in a text file, for judging by hand.
+    # `python copy_guard.py selftest`: run the built-in cases (a file named selftest is ./selftest).
     # Reconfigured here only: an importer owns its own streams.
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    if sys.argv[1:] == ["selftest"]:
+        sys.exit(selftest())
     if len(sys.argv) != 2:
-        print("usage: copy_guard.py <text file>", file=sys.stderr)
+        print("usage: copy_guard.py <text file>\n       copy_guard.py selftest", file=sys.stderr)
         sys.exit(2)
     try:
         with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:

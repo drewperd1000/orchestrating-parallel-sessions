@@ -5,10 +5,13 @@
 
 <!-- route-tags: fresh-eyes sweep lane read-only wrapper git show log gh pr view route allowlist -->
 
-    python <workspace>/.shared/scripts/sweep_read.py git [-C <repo>] show|log|ls-tree|merge-base|rev-parse ...
-    python <workspace>/.shared/scripts/sweep_read.py git [-C <repo>] cat-file -p <object>
-    python <workspace>/.shared/scripts/sweep_read.py gh pr view <n> --repo <your-github-user>/<repo> --json <fields>
-    python <workspace>/.shared/scripts/sweep_read.py route <terms...>
+    python <scripts>/sweep_read.py git [-C <repo>] show|log|ls-tree|merge-base|rev-parse ...
+    python <scripts>/sweep_read.py git [-C <repo>] cat-file -p <object>
+    python <scripts>/sweep_read.py gh pr view <n> --repo <owner>/<repo> --json <fields>
+    python <scripts>/sweep_read.py route <terms...>
+    python <scripts>/sweep_read.py selftest    (built-in cases; runs nothing)
+
+    <scripts> is the folder that holds these scripts.
 """
 import json
 import os
@@ -287,10 +290,132 @@ def _run(cmd, env, timeout):
     return p.returncode
 
 
+# ------------------------------------------------------------------------------ selftest
+
+def selftest():
+    """`sweep_read.py selftest`: the wrapper's refusals and passes on built-in cases. Exit 0 when
+    every case holds; otherwise each case that did not, then "selftest FAILED", and exit 1.
+
+    It runs no git, gh or route process and reads no repo. `-C` and `--repo` are checked against
+    a fixture repo set in place of the cached repo lists, which are put back afterwards; and
+    `_run` is replaced while it runs, so a check that wrongly passes a command fails the
+    selftest instead of running the command."""
+    import contextlib
+    import io
+    global _run
+    base = pathlib.Path(tempfile.gettempdir()) / "sweep-read-selftest"
+    repo, other = base / "repo", base / "other"
+    name = "%s/example-repo" % GH_OWNER
+    bad, count, ran = [], [0], []
+
+    def refuses(label, fn, args):
+        count[0] += 1
+        try:
+            got = fn(args)
+        except Refused:
+            return
+        bad.append("not refused: %s -> %r" % (label, got))
+
+    def passes(label, fn, args, want):
+        count[0] += 1
+        try:
+            got = fn(args)
+        except Refused as ex:
+            bad.append("refused: %s (%s)" % (label, ex))
+            return
+        if got != want:
+            bad.append("%s: got %r, wanted %r" % (label, got, want))
+
+    def no_run(cmd, env, timeout):
+        ran.append(cmd)
+        return 0
+
+    saved_repos, real_run = dict(_REPOS), _run
+    _REPOS.clear()
+    _REPOS.update(citable=[WORKSPACE, repo], known=[(repo, name)])
+    _run = no_run
+    try:
+        for args in (["log", "-1", "--oneline"], ["show", "--text", "HEAD"],
+                     ["cat-file", "-p", "HEAD"], ["merge-base", "--is-ancestor", "HEAD", "HEAD"],
+                     ["ls-tree", "HEAD", "--", "docs"]):
+            passes("git " + " ".join(args), check_git, args, (WORKSPACE, args))
+        passes("git -C <a citable repo>", check_git, ["-C", str(repo), "rev-parse", "HEAD"],
+               (repo, ["rev-parse", "HEAD"]))
+        for label, args in (
+                ("--output writes a file", ["log", "-1", "--output=x.py"]),
+                ("--outp= abbreviates --output", ["log", "-1", "--outp=x.py"]),
+                ("--output as two words", ["log", "-1", "--output", "x.py"]),
+                ("-c sets config", ["log", "-1", "-c"]),
+                ("-c joined to its value", ["log", "-1", "-ccore.pager=x"]),
+                ("--exec-path", ["log", "--exec-path=x"]),
+                ("--git-dir", ["log", "--git-dir=x"]),
+                ("--work-tree", ["log", "--work-tree=x"]),
+                ("--ext abbreviates --ext-diff", ["log", "-1", "--ext"]),
+                ("--textconv", ["show", "HEAD", "--textconv"]),
+                ("commit", ["commit", "-m", "x"]),
+                ("push", ["push"]),
+                ("a global option before the subcommand", ["--git-dir=x", "log"]),
+                ("cat-file without -p", ["cat-file", "--batch"]),
+                ("cat-file -p with an option", ["cat-file", "-p", "--batch"]),
+                ("cat-file -p with two objects", ["cat-file", "-p", "HEAD", "HEAD"]),
+                ("-C with no path", ["-C"]),
+                ("-C a folder that is not citable", ["-C", str(other), "log"]),
+                ("no subcommand", [])):
+            refuses("git " + label, check_git, args)
+
+        want = ["gh", "pr", "view", "12", "--repo", name, "--json", "title,state"]
+        passes("gh pr view --repo --json", check_gh,
+               ["pr", "view", "12", "--repo", name, "--json", "title,state"], want)
+        passes("gh pr view -R --json", check_gh,
+               ["pr", "view", "12", "-R", name, "--json", "title,state"], want)
+        for label, args in (
+                ("--web", ["pr", "view", "12", "--repo", name, "--web"]),
+                ("no --json", ["pr", "view", "12", "--repo", name]),
+                ("a repo not on this machine",
+                 ["pr", "view", "12", "--repo", "someone/else", "--json", "title"]),
+                ("a PR that is not a number", ["pr", "view", "main", "--repo", name, "--json", "title"]),
+                ("pr merge", ["pr", "merge", "12", "--repo", name]),
+                ("api", ["api", "repos/%s/pulls" % name]),
+                ("an extra option",
+                 ["pr", "view", "12", "--repo", name, "--json", "title", "--comments"]),
+                ("--json that is not field names",
+                 ["pr", "view", "12", "--repo", name, "--json", "title;rm"])):
+            refuses("gh " + label, check_gh, args)
+        refuses("route with no terms", run_route, [])
+
+        # The whole command, as a lane types it: each is refused with exit 2 and runs nothing.
+        for args in (["curl", "http://example.invalid"], [], ["route"], ["git", "push"],
+                     ["git", "log", "--output=x.py"], ["gh", "api", "repos"]):
+            count[0] += 1
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(args)
+            if code != 2 or "refused" not in err.getvalue():
+                bad.append("main(%r): exit %r, %r" % (args, code, err.getvalue()[:80]))
+    except Exception as ex:      # noqa: BLE001 - a crash is a failed case, reported as one
+        bad.append("the cases stopped: %s: %s" % (type(ex).__name__, ex))
+    finally:
+        _run = real_run
+        _REPOS.clear()
+        _REPOS.update(saved_repos)
+    count[0] += 1
+    if ran:
+        bad.append("a command was passed to run: %r" % ran)
+    for line in bad:
+        print("  [FAIL] %s" % line)
+    if bad:
+        print("sweep_read selftest FAILED: %d of %d case(s)" % (len(bad), count[0]))
+        return 1
+    print("sweep_read selftest passed: %d case(s), nothing run" % count[0])
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--route-inner"] and len(argv) == 2:
         return _route_inner(argv[1])
+    if argv == ["selftest"]:
+        return selftest()
     tool, rest = (argv[0], argv[1:]) if argv else ("", [])
     try:
         if tool == "git":

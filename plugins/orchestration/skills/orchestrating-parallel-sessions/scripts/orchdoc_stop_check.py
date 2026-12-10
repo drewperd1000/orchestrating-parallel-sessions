@@ -144,6 +144,29 @@ def _group_of_folder(name):
     return m.group(1) if m else None
 
 
+_LANE_FOLDER = re.compile(r"^(o\d+)(L\d+)(?:-|$)", re.I)
+
+
+def lane_of_path(path):
+    """(orch, lane) when `path` is inside a lane's worktree folder under a worktree root, else
+    None."""
+    try:
+        p = Path(path).resolve()
+    except Exception:
+        return None
+    for root in _worktree_roots():
+        try:
+            rel = p.relative_to(root.resolve())
+        except Exception:
+            continue
+        if not rel.parts:
+            continue
+        m = _LANE_FOLDER.match(rel.parts[0])
+        if m:
+            return m.group(1).lower(), m.group(1).lower() + "L" + m.group(2)[1:]
+    return None
+
+
 def _worktree_for(orch):
     """The worktree folder for group `orch`, or None. Several matches: the one whose OrchDoc was
     modified most recently (a folder without the OrchDoc counts as oldest)."""
@@ -224,6 +247,27 @@ _MISS_TTL = 600     # seconds a "no session file for this id" answer is trusted
 def _bound_orchestrator():
     """Which orchestrator this session IS, from its name. Static, permanent, nothing learned.
     """
+    got = _app_session_lookup()
+    return (got[0] or None) if got else None
+
+
+def _scheduled_task_not_orch(orch):
+    """True when this session is a desktop-app scheduled task whose title does not name `orch`.
+    """
+    if not orch:
+        return False
+    if (os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "").strip() in ("cli", "sdk-cli"):
+        return False
+    got = _app_session_lookup()
+    if not got or not isinstance(got[1], dict):
+        return False
+    if not str(got[1].get("scheduledTaskId") or "").strip():
+        return False
+    return (got[0] or "") != orch
+
+
+def _app_session_lookup():
+    """(title orch id or '', the session file's JSON) for this session, or None."""
     sid = _session_id()
     if not sid:
         return None
@@ -243,7 +287,7 @@ def _bound_orchestrator():
                         str(d.get("sessionId") or "").replace("local_", "")):
             return None
         m = TITLE_ID.match((d.get("title") or "").strip())
-        return (m.group(1).lower() if m else "", True)
+        return (m.group(1).lower() if m else "", d)
 
     cache = STATE_DIR / ("bind-%s.json" % want)
     try:
@@ -257,7 +301,7 @@ def _bound_orchestrator():
             if p.is_file():
                 got = _from(p)
                 if got is not None:
-                    return got[0] or None
+                    return got
     except Exception:
         pass                      # a bad cache is a slow turn, never a wrong answer
 
@@ -272,7 +316,7 @@ def _bound_orchestrator():
                     cache.write_text(json.dumps({"path": str(f)}), encoding="utf-8")
                 except Exception:
                     pass          # failing to cache costs a slow turn, nothing else
-                return got[0] or None
+                return got
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps({"miss": time.time()}), encoding="utf-8")
     except Exception:
@@ -411,7 +455,7 @@ def _doc_hash(doc):
 
     for raw in text.split("\n"):
         ln = re.sub(r"\s+", " ", raw).strip()
-        head = re.match(r"^#{1,6} \S*\s*([A-Z]{1,3}\d+[a-z]?)\b", ln)
+        head = _HEAD_ID.match(ln)
         if head:
             flush()
             eid, status, opened, settled, stamps, prose = head.group(1), None, 0, 0, 0, 0
@@ -538,7 +582,12 @@ def _read_payload():
 
     def go():
         try:
-            box["p"] = json.load(sys.stdin)
+            src = sys.stdin
+            buf = getattr(src, "buffer", None)
+            if buf is not None:
+                box["p"] = json.loads(buf.read().decode("utf-8", "replace"))
+            else:
+                box["p"] = json.load(src)
         except Exception:
             pass
 
@@ -767,8 +816,120 @@ def _duplicate_ask(orch):
         return 0
 
 
+def _srq():
+    """An import that fails while the file IS there raises.
+    """
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    try:
+        import shared_rule_requests
+    except ImportError:
+        if not (here / "shared_rule_requests.py").exists():
+            return None
+        raise
+    return shared_rule_requests
+
+
+def _shared_rule_report(orch):
+    try:
+        mod = _srq()
+        return mod.stop_check(orch) if mod else None
+    except Exception as exc:
+        sys.stderr.write("[orchdoc-stop-check] shared-rule request check failed (%s: %s); "
+                         "this Stop was not checked for open requests.\n"
+                         % (type(exc).__name__, exc))
+        return None
+
+
+HOLD_MAX_BLOCKS = 6
+
+
+def _alert_log_mod():
+    """An import that fails while the file IS there raises.
+    """
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    try:
+        import alert_log
+    except ImportError:
+        if not (here / "alert_log.py").exists():
+            return None
+        raise
+    return alert_log
+
+
+def _save_state(state_file, state):
+    try:
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _hold_gates(state_file, state, orch):
+    """2 when the rule-book queue or the alert log holds this Stop, else None.
+
+    hold_blocks counts held Stops in a row from either gate. At HOLD_MAX_BLOCKS this Stop is
+    free: neither queue is read, the ids the last held Stop named are handed on, the release is
+    loud, and the count starts again."""
+    n = int(state.get("hold_blocks") or 0)
+    if n >= HOLD_MAX_BLOCKS:
+        notes = []
+        sr_ids = list(state.get("hold_sr_ids") or [])
+        al_ids = list(state.get("hold_al_ids") or [])
+        if sr_ids:
+            try:
+                _srq().standdown(orch, sr_ids)
+                notes.append("rule-book requests %s: the rule-book owner is told at its next Stop"
+                             % ", ".join(sr_ids))
+            except Exception as exc:
+                notes.append("rule-book requests %s: telling the rule-book owner FAILED (%s)"
+                             % (", ".join(sr_ids), type(exc).__name__))
+        if al_ids:
+            try:
+                notes.append("alerts %s: %s" % (", ".join(al_ids),
+                                                 _alert_log_mod().release(orch, al_ids)))
+            except Exception as exc:
+                notes.append("alerts %s: handing them on FAILED (%s)"
+                             % (", ".join(al_ids), type(exc).__name__))
+        sys.stderr.write(
+            "\n[orchdoc-stop-check] HOLDS STANDING DOWN after %d held Stops in a row. Still open "
+            "and still yours: %s.\n" % (n, "; ".join(notes) or "the one-time messages shown"))
+        state.update(hold_blocks=0, hold_sr_ids=[], hold_al_ids=[])
+        _save_state(state_file, state)
+        return None
+    texts, sr_ids, al_ids = [], [], []
+    res = _shared_rule_report(orch)
+    if res and (res.get("hold_text") or res.get("once_text")):
+        texts += [t for t in (res.get("hold_text"), res.get("once_text")) if t]
+        sr_ids = list(res.get("hold") or [])
+    try:
+        mod = _alert_log_mod()
+        al = mod.stop_check(orch) if mod else None
+    except Exception as exc:
+        sys.stderr.write("[orchdoc-stop-check] alert log check failed (%s); this Stop was not "
+                         "checked for open alerts.\n" % type(exc).__name__)
+        al = None
+    if al and al.get("hold"):
+        texts.append(al["hold_text"])
+        al_ids = list(al["hold"])
+    if not texts:
+        if n or state.get("hold_sr_ids") or state.get("hold_al_ids"):
+            state.update(hold_blocks=0, hold_sr_ids=[], hold_al_ids=[])
+            _save_state(state_file, state)
+        return None
+    sys.stderr.write("\n\n".join(texts) + "\n")
+    state.update(hold_blocks=n + 1, hold_sr_ids=sr_ids, hold_al_ids=al_ids, orch=orch)
+    _save_state(state_file, state)
+    return 2
+
+
 def main() -> int:
     orch, ws = _whose_session()
+    if _scheduled_task_not_orch(orch):
+        orch, ws = None, None
+    _SESSION_ORCH[0] = orch if ws is not None else None
     dup = _duplicate_ask(orch)
     if dup:
         return dup
@@ -792,6 +953,17 @@ def main() -> int:
         except Exception:
             state = {}
 
+    held_before = int(state.get("hold_blocks") or 0)
+    if held_before >= HOLD_MAX_BLOCKS:
+        _hold_gates(state_file, state, orch)       # at the cap: releases, reads neither queue
+        state["consecutive_blocks"] = 0
+        _save_state(state_file, state)
+        sys.stderr.write(
+            "[orchdoc-stop-check] This Stop is free after %d held Stops in a row. Anything the "
+            "held Stops asked for (an OrchDoc update, an instruction to acknowledge) is STILL "
+            "OWED; if an escape keeps failing, tell the human what fails.\n" % held_before)
+        return 0
+
     _blocks = int(state.get("consecutive_blocks") or 0)
     if _blocks >= MAX_CONSECUTIVE_BLOCKS:
         state["consecutive_blocks"] = 0
@@ -806,12 +978,19 @@ def main() -> int:
             "    The guard could not be satisfied %d times running, so something is WRONG WITH\n"
             "    THE ESCAPE, not with you repeating it. TELL THE HUMAN what is failing rather than\n"
             "    trying it again.\n\n" % (_blocks, _blocks))
+        # The rule-book and alert holds are not part of this stand-down: hold_blocks above
+        # caps them, and every other held Stop with them.
+        if _hold_gates(state_file, state, orch) == 2:
+            return 2
         return 0
 
     pending = _pending_both(doc, orch)
     if pending:
         sys.stderr.write(_instruction_report(doc, orch, pending))
-        _bump(state_file, dict(state, orch=orch), state, +1)
+        _bump(state_file, dict(state, orch=orch, hold_blocks=held_before + 1), state, +1)
+        return 2
+
+    if _hold_gates(state_file, state, orch) == 2:
         return 2
 
     cur = _doc_hash(doc)
@@ -859,12 +1038,49 @@ def main() -> int:
         "stop again - it will let you through. Saying it out loud is the whole cost.\n"
         % (doc.name, orch, orch, orch, orch, orch, _reader_example(doc.name, orch))
     )
+    new_state["hold_blocks"] = held_before + 1
     _bump(state_file, new_state, state, +1)
     return 2
 
 
+_SESSION_ORCH = [None]
+
+
+def _notices_at_stop(code):
+    orch = _SESSION_ORCH[0]
+    if not orch or code not in (0, 2):
+        return code
+    try:
+        import notice_relay_prompt as _nrp
+        if not _nrp.notices_allowed():
+            return code
+    except ImportError:
+        pass
+    mod = _alert_log_mod()
+    if mod is None or not hasattr(mod, "owner_fallback"):
+        return code
+    text, _ids = mod.owner_fallback(orch, via="stop-held" if code == 2 else "stop-shown")
+    if not text:
+        return code
+    if code == 2:
+        sys.stderr.write("\n" + text + "\n")
+    else:
+        sys.stdout.write(json.dumps({"systemMessage": text}) + "\n")
+    return code
+
+
+def _run() -> int:
+    code = main()
+    try:
+        return _notices_at_stop(code)
+    except Exception as exc:
+        sys.stderr.write("[orchdoc-stop-check] notice check failed (%s); notices were not "
+                         "shown.\n" % type(exc).__name__)
+        return code
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(_run())
     except Exception:
         sys.exit(0)  # fail open, always - a broken guard must never wedge every orchestrator

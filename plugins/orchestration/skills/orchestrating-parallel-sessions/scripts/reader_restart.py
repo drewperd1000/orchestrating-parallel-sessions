@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """
 <!-- subject: orchestration -->
-
-  THE SET IS COMPUTED, NEVER LISTED. `import_closure` reads render_orchdoc_reader.py with `ast`
-  and follows every `import x` / `from x import y` (at any depth in the file, so the function-local
-  imports count) that names a .py file in the same folder, then does the same for each of those.
-  A module added to the Reader's imports tomorrow is watched tomorrow.
 """
 import ast
 import hashlib
@@ -14,8 +9,12 @@ import threading
 import time
 from pathlib import Path
 
+import include_parts
+
 SETTLE_SECONDS = 20.0       # files must be unchanged this long before a restart
 POLL_SECONDS = 5.0
+RETRY_FIRST_SECONDS = 60.0
+RETRY_MAX_SECONDS = 900.0   # ...and each later one waits twice as long, up to this
 LOCK_STALE_SECONDS = 600
 
 
@@ -39,15 +38,17 @@ def _imported_names(path):
 
 def import_closure(entry, scripts_dir=None):
     """Every .py file in `scripts_dir` that `entry` imports, directly or through another, plus
-    `entry` itself. Sorted list of resolved Paths. Names that are not a file there (the standard
+    `entry` itself, and every part a file in the set runs with `_include("x")`, followed the same
+    way. Sorted list of resolved Paths. Names that are not a file there (the standard
     library) are skipped; so is a name whose file does not exist yet."""
     entry = Path(entry).resolve()
     folder = Path(scripts_dir).resolve() if scripts_dir else entry.parent
     seen, todo = {entry}, [entry]
     while todo:
         cur = todo.pop()
-        for name in _imported_names(cur):
-            cand = folder / (name + ".py")
+        cands = [folder / (name + ".py") for name in _imported_names(cur)]
+        cands += include_parts.included_parts(cur)
+        for cand in cands:
             if cand.is_file():
                 cand = cand.resolve()
                 if cand not in seen:
@@ -109,7 +110,8 @@ class Restarter:
 
     def __init__(self, entry, baseline, idle, drain, undrain, restart, log,
                  scripts_dir=None, settle=SETTLE_SECONDS, lock_held=lambda: False,
-                 clock=time.monotonic):
+                 clock=time.monotonic, retry_first=RETRY_FIRST_SECONDS,
+                 retry_max=RETRY_MAX_SECONDS):
         self.entry = Path(entry).resolve()
         self.scripts_dir = scripts_dir
         self.base = dict(baseline)
@@ -123,6 +125,10 @@ class Restarter:
         self.done = False
         self._said = None          # the last "waiting" reason logged, so it is said once
         self._failed = None        # the content signature of a restart that failed
+        self.retry_first, self.retry_max = retry_first, retry_max
+        self._retry_at = None      # when a failed restart is tried again
+        self._retry_in = retry_first
+        self._retry_said = False
 
     def _say(self, key, line):
         if self._said != key:
@@ -156,7 +162,13 @@ class Restarter:
         names = ", ".join(sorted(Path(p).name for p in self.pending))
         sig = tuple(sorted((str(p), self._cur.get(p)) for p in self.pending))
         if sig == self._failed:
-            return False
+            if self._retry_at is None or now < self._retry_at:
+                return False
+            if not self._retry_said:      # once per wait, not on every look while it is busy
+                self._retry_said = True
+                self.log("restart: trying again after the earlier failure")
+        else:
+            self._retry_in = self.retry_first
         if self.lock_held():
             self._say("lock", "restart: waiting - a delivery holds the apply lock (%s changed)"
                       % names)
@@ -183,9 +195,13 @@ class Restarter:
             self.done = True
             return True
         self._failed = sig
+        self._retry_at = self.clock() + self._retry_in
+        wait = self._retry_in
+        self._retry_in = min(self._retry_in * 2, self.retry_max)
+        self._retry_said = False
         self.undrain()
-        self.log("restart: FAILED - the old process went on serving; will try again only "
-                 "after another file changes")
+        self.log("restart: FAILED - the old process went on serving; will try again in %d s"
+                 % wait)
         return False
 
 

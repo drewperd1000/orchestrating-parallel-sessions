@@ -47,8 +47,22 @@ ITEM_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
 _GLYPHS = (r"[ -㌀\U0001F000-\U0001FAFF⚠⛔⭐✅❌️\s]*")
 PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[[ x]\]\s*)?" + _GLYPHS)
 SCATTER_RUNS = 3
-FIELD_RE = re.compile(r"^\*\*(Status|Owner|Opened|Depends|Touches|Done-when|Attested-by|"
-                      r"Reviewed|Resolved|Scope|Enriched|Why it is tracked)\b")
+# `Class` is the work-item class line (`**Class:** C - why`), written under the Status line the
+# same way the other fields are, so it is a field here too and not a bold run in prose.
+# `Priority` is the line `orchdoc.py priority` writes; od_rewrite's preserve keeps it byte for
+# byte, so judging it as prose left an entry that carries one unable to pass.
+# ONE list of field-line names for od_rewrite (preserve keeps each such line byte for byte),
+# wall_of_text (units_from skips them, so checks 1, 2 and 4 never judge them) and this gate.
+# `Done when` is written with a space or a hyphen; `Why the human`, `Still possible` and `Tried` are
+# the fields `orchdoc.py add --kind question` writes (a long "Done when:" line was split into
+# bullets and preserve accepted it, because only "Done-when" was a field).
+# `Who sees it` is the field line every legal-wording entry carries.
+# This file is published as workspace-agnostic: no session or lane ids in it.
+FIELD_NAMES = ("Status", "Owner", "Opened", "Depends", "Touches", "Done[- ]when", "Attested-by",
+               "Reviewed", "Resolved", "Scope", "Enriched", "Why it is tracked", "Class",
+               "Priority", "Blocked-by", "Provenance", "Why the human", "Still possible", "Tried",
+               "Who sees it")
+FIELD_RE = re.compile(r"^\*\*(" + "|".join(FIELD_NAMES) + r")\b")
 MIN_CHARS = 80
 THRESHOLD = 0.80
 
@@ -99,7 +113,7 @@ def paragraphs_in(lines):
 
 
 def added_lines(diff_text):
-    """The lines a unified diff ADDS, with `+` stripped. Hunk headers dropped.
+    """The lines a unified diff ADDS, with `+` stripped. Each hunk header becomes a blank line.
 
     ⛔ A LINE THE SAME DIFF ALSO REMOVES WAS MOVED, NOT WRITTEN, and it comes back as a blank
     like any other unchanged line. A diff shows a relocated entry as removed in one place and
@@ -143,7 +157,18 @@ def added_lines(diff_text):
             moved.update(r)
     out = []
     for i, ln in enumerate(diff):
-        if ln.startswith("+++") or ln.startswith("@@"):
+        if ln.startswith("+++"):
+            continue
+        if ln.startswith("@@"):
+            # A hunk header marks lines the diff does not print, so what was added after it
+            # is not next to what was added before it. gate 5 diffs with `--unified=0`, which
+            # prints no unchanged lines at all, and dropping the header joined the two: a
+            # plain list item added at the end of one entry was read as the first line of one
+            # unit with the `**Class:**` lines added under 14 other entries, and refused as 14
+            # scattered bold runs. A diff that does print context turns the same gap into a
+            # blank line, which already ends a paragraph, so a blank here makes the two read
+            # alike. The moved-run logic above is untouched: its runs already end at a header.
+            out.append("")
             continue
         if i in moved:
             out.append("")

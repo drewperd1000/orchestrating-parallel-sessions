@@ -36,11 +36,15 @@ ID_IN_PROSE = re.compile(
     r"(?:\b(?P<orch>[oO]\d+)(?::|/|['\u2019]s\s+|[ \t]+))?"
     r"\b(?P<id>(?:%s)\d+)\b" % "|".join(PREFIXES))
 
-# Underscores that delimit markdown emphasis: a run not flanked by letters or digits on both
-# sides. `_W98_` and `__W98__` lose them; the underscores inside `snake_case_W5` stay.
 EMPHASIS_UNDERSCORES = re.compile(r"(?<![A-Za-z0-9_])_+|_+(?![A-Za-z0-9_])")
 
 ONE_CAPITAL_SERIES = re.compile(r"(?:^|[^A-Za-z0-9])[A-Z]-$")
+
+EXAMPLE_NUMBER = re.compile(r"9{3,}")
+
+
+def _is_example_id(eid):
+    return EXAMPLE_NUMBER.fullmatch(eid.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) is not None
 
 def _reader_ports():
     """8787, and the `reader_port` setting when one is set: the links the tools print use it."""
@@ -179,7 +183,9 @@ def _ids_in(text):
             orch = orch or kept[lead - 1]
         elif before and before in "#/\\._@$":
             continue
-        kept[m.end()] = orch
+        kept[m.end()] = orch                    # an example id still leads a slash list
+        if _is_example_id(m.group("id")):
+            continue
         out.append((orch, m.group("id"), start))
     return out
 
@@ -380,6 +386,99 @@ def findings(text, orch, workspace):
             out.append((raw, "(line %d is in no entry - name the entry id and link it)" % line,
                         None, ""))
     return out + rule_findings(text)
+
+
+
+READER_URL_ANY = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost):(?:" + _reader_ports() + r")/#(?P<orch>o\d+)/"
+    r"(?P<id>[A-Z]{1,3}\d+)(?P<suffix>[a-z]?)(?![A-Za-z0-9])")
+NOT_LANDED_ESCAPE = re.compile(r"\bnot\s+landed\s+yet\b", re.I)
+REF_TIMEOUT_S = 4
+CANONICAL_REF = "origin/main"
+
+
+def _ref_text(workspace, rel):
+    """The text of `rel` at origin/main in the workspace's repo, or None on any git error."""
+    try:
+        try:
+            from no_window import flags
+        except ImportError:
+            def flags(extra=0):
+                return extra
+        import subprocess
+        p = subprocess.run(["git", "-C", str(workspace), "show", "%s:%s" % (CANONICAL_REF, rel)],
+                           capture_output=True, timeout=REF_TIMEOUT_S, creationflags=flags())
+        if p.returncode != 0:
+            return None
+        return p.stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _ref_ids(docs, orch, cache):
+    """Entry ids in origin/main's copy of `orch`'s doc, or None when the ref cannot be read."""
+    if orch not in cache:
+        got = None
+        text = _ref_text(docs.workspace, "ORCHESTRATOR-DECISIONS-%s.md" % orch)
+        if text is not None:
+            try:
+                ents, _ = docs.orchdoc().parse_entries(text.splitlines())
+                got = {e["id"] for e in ents}
+            except Exception:
+                got = None
+        cache[orch] = got
+    return cache[orch]
+
+
+def unlanded_findings(text, workspace):
+    """[(orch, id)] for each Reader-linked entry the human cannot open: absent from the main
+    checkout's doc and from origin/main's. [] when every linked entry is there, or on error."""
+    if not text or "8787" not in text and "localhost" not in text and "127.0.0.1" not in text:
+        return []
+    code_free = strip_code(text)
+    wanted = []
+    for line in code_free.split("\n"):
+        if NOT_LANDED_ESCAPE.search(line):
+            continue
+        for m in READER_URL_ANY.finditer(line):
+            eid = m.group("id")
+            if _is_example_id(eid):
+                continue
+            key = (m.group("orch").lower(), eid + m.group("suffix"))
+            if key not in wanted:
+                wanted.append(key)
+    if not wanted:
+        return []
+    docs, ref_cache, out = Docs(workspace), {}, []
+    for orch, eid in wanted:
+        ents = docs.entries(orch)
+        if ents is None:
+            continue                             # no such doc on disk: not this check's case
+        base = eid.rstrip("abcdefghijklmnopqrstuvwxyz")
+        if eid in ents or base in ents:
+            continue
+        ref = _ref_ids(docs, orch, ref_cache)
+        if ref is None or eid in ref or base in ref:
+            continue                             # landed but not yet delivered, or fail open
+        out.append((orch, eid))
+    return out
+
+
+def report_unlanded(bad):
+    lines = ["STOP BLOCKED - %d linked OrchDoc entr%s not landed, so the human cannot open %s.\n"
+             % (len(bad), "y is" if len(bad) == 1 else "ies are",
+                "it" if len(bad) == 1 else "them"),
+             "The Reader serves the main checkout, which follows origin/main. These ids are in",
+             "neither, so they exist only in a local file (your worktree), and the link opens",
+             "nothing:\n"]
+    for orch, eid in bad:
+        lines.append("    %s:%s -> http://127.0.0.1:8787/#%s/%s" % (orch, eid, orch, eid))
+    lines.append("\nLand the doc first: python <scripts>/orchdoc.py commit --doc <oN>. If a")
+    lines.append("gate refuses it, fix what the refusal names and run commit again, then confirm")
+    lines.append("the id is on origin/main before pointing the human at it.")
+    lines.append("If it cannot land this turn, say so on the same line as the link, with the")
+    lines.append("words \"not landed yet\", e.g. \"W9999 (not landed yet: gate A-BOLDLEAD refused).\"")
+    return "\n".join(lines) + "\n"
 
 
 
@@ -789,11 +888,18 @@ def main():
             sys.stderr.write("[reader-links] pre-label check skipped: %s: %s\n"
                              % (type(exc).__name__, exc))
             pbad = []
+        try:
+            ubad = unlanded_findings(text, workspace) if orch else []
+        except Exception as exc:                 # a broken landing check skips only itself
+            sys.stderr.write("[reader-links] landing check skipped: %s: %s\n"
+                             % (type(exc).__name__, exc))
+            ubad = []
         message = "\n".join(m for m in (report(bad, orch) if bad else "",
+                                        report_unlanded(ubad) if ubad else "",
                                         report_scripts(sbad) if sbad else "",
                                         report_names(nbad) if nbad else "",
                                         report_pre_labels(pbad) if pbad else "") if m)
-        bad = bad + sbad + nbad + pbad
+        bad = bad + ubad + sbad + nbad + pbad
     except Exception as exc:                     # fail OPEN, and say so
         sys.stderr.write("[reader-links] check skipped: %s: %s\n" % (type(exc).__name__, exc))
         return 0

@@ -32,6 +32,7 @@ ORCHDOC = SCRIPTS / "orchdoc.py"
 #: Must equal `orchdoc.READER_LANDING_REL` and `orchdoc.JOB_NAME_RE` (the test asserts both). Not
 #: imported, so loading this module never runs orchdoc's workspace discovery.
 QUEUE_REL = ".shared/state/reader-landing"
+FAILED_REL = QUEUE_REL + "/failed"
 JOB_NAME_RE = re.compile(r"^(\d{20})-[0-9a-f]{6}\.json$")
 
 FIRST_PAUSE = 3.0          # seconds before the first retry; doubles on each failure
@@ -47,6 +48,7 @@ DONE_MAX = 200             # ...and at most this many of them
 LAND_DEBOUNCE = 2.0
 #: Windows: the priority class each `land-job` runs at, with its git calls (they inherit it).
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+NORMAL_PRIORITY_CLASS = 0x00000020
 #: POSIX: how much `land-job` is niced.
 LAND_NICE = 10
 
@@ -61,6 +63,7 @@ COPY_PAST_BEST = 12        # versions read past the closest one found, before th
 #: Must equal `orchdoc.READER_TIPS_REL` (the test asserts it): the Reader's record of its own
 #: last write to each doc, which tells a copy waiting for its saves to land from a stuck one.
 TIPS_REL = QUEUE_REL + "/tips"
+NORMAL_REL = QUEUE_REL + "/normal-priority"
 
 
 def job_keys(op):
@@ -112,6 +115,28 @@ class LandingWorker:
         self._last = None       # the last landing that succeeded
         self._landed = 0
         self._done = []         # recent landings, oldest first: the page marks their notes
+        self._final = self._load_failed()
+
+    def _load_failed(self):
+        """[{doc, nid, text, why, job}] for each change kept in FAILED_REL, oldest first."""
+        out = []
+        d = self.workspace / FAILED_REL
+        try:
+            names = sorted(p.name for p in d.iterdir() if JOB_NAME_RE.match(p.name))
+        except OSError:
+            return out
+        for name in names:
+            try:
+                with open(str(d / name), "rb") as fh:
+                    job = json.loads(fh.read().decode("utf-8"))
+                f = job.get("failed") if isinstance(job.get("failed"), dict) else {}
+                out.append({"job": name, "doc": str(job.get("doc") or ""),
+                            "nid": str(f.get("entry") or ""),
+                            "text": str(f.get("change") or job.get("message") or ""),
+                            "why": str(f.get("why") or "it can no longer land")})
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        return out
 
     # ---- control -------------------------------------------------------------------------
     def start(self):
@@ -205,6 +230,7 @@ class LandingWorker:
     # ---- the loop ------------------------------------------------------------------------
     def _run(self):
         self._remove_old_temp_files()
+        self._remove_stale_normal_marks()
         while True:
             with self._cv:
                 if self._stopping:
@@ -237,6 +263,53 @@ class LandingWorker:
                     p.unlink()
         except OSError:
             pass
+
+    def _is_normal(self, name):
+        """Does this change's next try run at normal priority? Yes once a try of it timed out.
+        This run of the Reader keeps that in `_state`; the mark in NORMAL_REL outlives a restart."""
+        with self._mx:
+            if (self._state.get(name) or {}).get("normal"):
+                return True
+        return os.path.isfile(str(self.workspace / NORMAL_REL / name))
+
+    def _mark_normal(self, name):
+        d = self.workspace / NORMAL_REL
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            with open(str(d / name), "ab"):
+                pass
+        except OSError as ex:
+            self.log("landing: could not write the normal-priority mark of %s in %s (%s); only "
+                     "this run of the Reader remembers it" % (name, NORMAL_REL, type(ex).__name__))
+
+    def _unmark_normal(self, name):
+        try:
+            os.unlink(str(self.workspace / NORMAL_REL / name))
+        except OSError:
+            pass
+
+    def _job_gone(self, name):
+        """True only when the job file is not there. Any other error (Windows refuses a file
+        that is being replaced this instant) does not mean the change left the queue."""
+        try:
+            os.stat(str(self.dir / name))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
+
+    def _remove_stale_normal_marks(self):
+        """At start: the marks of changes no longer queued (one landed while no Reader ran, or a
+        Reader stopped between a landing and its record of it)."""
+        try:
+            names = [p.name for p in (self.workspace / NORMAL_REL).iterdir()
+                     if JOB_NAME_RE.match(p.name)]
+        except OSError:
+            return
+        for name in names:
+            if self._job_gone(name):
+                self._unmark_normal(name)
 
     def _read(self, name):
         """-> (meta or None, found) for one job file, re-read only when it changed. `found` is
@@ -301,12 +374,17 @@ class LandingWorker:
             meta, found = self._read(name)
             if found:
                 out[name] = meta
+        left = []
         with self._mx:
             for name in list(self._meta):
                 if name not in out:
                     self._meta.pop(name, None)
                     self._state.pop(name, None)
                     self._unreadable.pop(name, None)
+                    left.append(name)
+        for name in left:
+            if self._job_gone(name):
+                self._unmark_normal(name)
         return out
 
     def _next(self):
@@ -350,18 +428,23 @@ class LandingWorker:
         with self._mx:
             self._running = name
         res, why = None, ""
+        timed_out = False
+        normal = self._is_normal(name)
         try:
             env = dict(os.environ, ORCHDOC_WORKSPACE=str(self.workspace))
             p = subprocess.Popen([self.python, str(self.orchdoc), "land-job",
                                   "--job", str(self.dir / name), "--json"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, cwd=str(self.workspace), env=env,
-                                 creationflags=flags(_low_priority()))
+                                 creationflags=flags(_normal_priority() if normal
+                                                     else _low_priority()))
             self._proc = p
-            _lower_priority(p.pid)
+            if not normal:
+                _lower_priority(p.pid)
             try:
                 out, err = p.communicate(timeout=JOB_TIMEOUT)
             except subprocess.TimeoutExpired:
+                timed_out = True
                 p.kill()
                 out, err = p.communicate()
                 why = ("the landing took longer than %d seconds and was stopped; it is tried "
@@ -387,16 +470,22 @@ class LandingWorker:
             self._proc = None
             with self._mx:
                 self._running = None
-        self._record(meta, res, why)
+        self._record(meta, res, why, timed_out=timed_out)
 
-    def _record(self, meta, res, why):
+    def _record(self, meta, res, why, timed_out=False):
         """Remember how one landing went. The log line is written after the lock is let go, so
-        a slow console can never hold up `status()` and with it a page request."""
+        a slow console can never hold up `status()` and with it a page request.
+
+        `timed_out`: `_land` stopped the `land-job` itself after JOB_TIMEOUT. A `land-job` whose
+        git call hit its 60-second limit says so in `land_detail` (see `_fetch_timed_out`).
+        The normal-priority mark (NORMAL_REL) is written or removed after the lock too."""
         name, doc = meta["name"], meta["doc"]
         now = time.monotonic()
+        mark = None
         with self._mx:
             if res is not None and res.get("restored"):
                 self._state.pop(name, None)
+                mark = False
                 wall = time.time()
                 self._done = [d for d in self._done if wall - d["at"] < DONE_KEEP][-DONE_MAX:]
                 self._done.append({"job": name, "doc": doc, "nid": meta.get("nid") or "",
@@ -407,8 +496,19 @@ class LandingWorker:
                                    "at": wall})
                 line = "landing: main refused %s, and this computer's copy was put back: %s" % (
                     name, str(res.get("error") or "")[:160])
+            elif res is not None and res.get("terminal"):
+                self._state.pop(name, None)
+                mark = False
+                self._final = [f for f in self._final if f["job"] != name] + [{
+                    "job": name, "doc": doc, "nid": str(res.get("entry") or meta.get("entry")
+                                                        or ""),
+                    "text": str(res.get("change") or meta.get("message") or ""),
+                    "why": str(res.get("error") or res.get("land_detail") or "")[:400]}]
+                line = "landing: %s can never land and is not retried (kept in %s): %s" % (
+                    name, FAILED_REL, str(res.get("error") or "")[:200])
             elif res is not None and res.get("ok") and (res.get("landed") or res.get("gone")):
                 self._state.pop(name, None)
+                mark = False
                 if res.get("landed"):
                     self._landed += 1
                     # The ids it landed under, when a landing renamed it (this one or an
@@ -468,10 +568,18 @@ class LandingWorker:
                     if st["content"] >= PARK_AFTER:
                         st["parked"] = True
                         pause = MAX_PAUSE
+                if timed_out or _fetch_timed_out(res):
+                    st["normal"] = True
+                    mark = True
                 st["next"] = now + pause
                 st["next_wall"] = time.time() + pause
-                line = "landing: NOT landed %s (%s, retry in %.0fs): %s" % (
-                    name, kind, pause, detail[:160])
+                line = "landing: NOT landed %s (%s, retry in %.0fs): %s%s" % (
+                    name, kind, pause, detail[:160],
+                    "; it timed out, so its next tries run at normal priority" if mark else "")
+        if mark:
+            self._mark_normal(name)
+        elif mark is False:
+            self._unmark_normal(name)
         self.log(line)
         if self.copies is not None:
             self.copies.poke()        # a landing may have refreshed its doc's copy
@@ -521,7 +629,13 @@ class LandingWorker:
                     stuck.append({"doc": d, "nid": s.get("nid"),
                                   "text": str(s.get("text") or "")[:160],
                                   "why": str(s.get("why") or "")[:200]})
-            done = [dict(d, id=d["job"][:-len(".json")], ago=int(now - d["at"]))
+            final = list(self._final)
+        for f in final:
+            if (self.workspace / FAILED_REL / f["job"]).exists():
+                stuck.append({"doc": f["doc"], "nid": f["nid"], "text": f["text"][:160],
+                              "why": f["why"][:400], "final": True})
+        with self._mx:
+            done =[dict(d, id=d["job"][:-len(".json")], ago=int(now - d["at"]))
                     for d in self._done if now - d["at"] < DONE_KEEP]
             out = {"enabled": True, "pending": len(names), "running": self._running is not None,
                    "failing": failing, "unreadable": unreadable, "stuck": stuck,
@@ -535,6 +649,19 @@ def _low_priority():
     """creationflags for a background `land-job`: below-normal priority on Windows, so the
     browser and the Reader keep the processor while it fetches, rebases and pushes."""
     return BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
+
+
+def _normal_priority():
+    """Elsewhere 0: the try is simply not niced.
+    """
+    return NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
+
+
+def _fetch_timed_out(res):
+    """The class name is at the start of the text, so the 160-character cut cannot hide it.
+    """
+    return (isinstance(res, dict) and not res.get("landed")
+            and "lander raised TimeoutExpired" in str(res.get("land_detail") or ""))
 
 
 def _lower_priority(pid):
@@ -640,7 +767,8 @@ class CopyWatch:
     def _git(self, args, data=None):
         try:
             p = subprocess.run(["git", "-C", str(self.workspace)] + args, input=data,
-                               capture_output=True, timeout=120, creationflags=flags())
+                               capture_output=True, timeout=120,
+                               creationflags=flags(_low_priority()))
         except (OSError, subprocess.SubprocessError):
             return 1, b""
         return p.returncode, p.stdout

@@ -97,6 +97,12 @@ KEYS = {
     "reader_port": ("The port the Reader listens on and the links to entries point at (default "
                     "8787). Set it when another program already uses 8787, and start the Reader "
                     "with --port <the same number>.", "ORCHDOC_READER_PORT"),
+    "triage_group": ("The orchestrator id that a routed ask (an ambiguity, or an ask after a "
+                     "failure) goes to first; that group's agreement is then required before the "
+                     "ask reaches the human. 'none' turns routing off.", "ORCHDOC_TRIAGE_GROUP"),
+    "triage_address": ("What a session passes to SendMessage to reach the triage group. Shown in "
+                       "the message that tells a session to route an ask.",
+                       "ORCHDOC_TRIAGE_ADDRESS"),
 }
 
 SESSION_SCOPED = {"me"}
@@ -104,7 +110,7 @@ SESSION_SCOPED = {"me"}
 VALID = {"launch_mode": ("manual", "hybrid")}
 
 OPTIONAL = {"prefixes", "pre_label_prefixes", "doc_folders", "work_notes_dir", "artifact_re",
-            "reader_port", "reader_own_docs"}
+            "reader_port", "reader_own_docs", "triage_group", "triage_address"}
 
 
 def get_text(key, default=""):

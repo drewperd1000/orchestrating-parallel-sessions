@@ -29,6 +29,12 @@ def apply_priority(lines, eid, choice):
     ents = [e for e in orchdoc.parse_entries(lines)[0]
             if e["id"] == eid and not e.get("archived")]
     if len(ents) != 1:
+        if not ents:
+            new = "**Priority:** " + choice
+            for a in orchdoc.parse_entries(lines)[0]:
+                if a["id"] == eid and a.get("archived") and any(
+                        l.strip() == new for l in lines[a["line"] - 1:orchdoc._entry_end(a)]):
+                    return None
         return "%s is not a live entry here" % eid
     e = ents[0]
     lo, hi = e["line"] - 1, orchdoc._entry_end(e)

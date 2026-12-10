@@ -191,7 +191,7 @@ def gate(doc, step, before_text, require_change=True):
             "E-SETTLEDNOTSTRUCK": "settled sub-items are not `- [x]` (the checked box renders "
                                   "green, grey and struck NATIVELY - that is the whole form)",
             "E-ALLSUBSDONE":      "every sub-item is done but the container is still live",
-            "E-IDSHAPE":          "an id is not PREFIX+NUMBER (`D9907 - pick a layout`, not `D-PAUSE`)",
+            "E-IDSHAPE":          "an id is not PREFIX+NUMBER",
             "E-IDORDER":          "numbers do not run in order, so the section must be scanned",
         }
         try:
@@ -209,6 +209,31 @@ def gate(doc, step, before_text, require_change=True):
                 "--commit` and `orchdoc.py reorder --doc <doc> --commit`."
                 % (code, sec, ", ".join(str(n) for n in lns[:6]), FORM[code]))
     return (not reasons), reasons
+
+
+def gate_blockers(doc):
+    """The whole-doc gate result `orchdoc.py check` would give: (count, {code: n}, error).
+    """
+    try:
+        found = [f for f in od.check_doc(doc) if f.code in od.BLOCKING]
+    except Exception as ex:   # an unreadable result must be said, never read as "none"
+        return None, {}, repr(ex)
+    by = {}
+    for f in found:
+        by[f.code] = by.get(f.code, 0) + 1
+    return len(found), by, ""
+
+
+def gate_line(doc, doc_arg="<doc>"):
+    n, by, err = gate_blockers(doc)
+    if n is None:
+        return ("gate: could not be computed (%s). Run `orchdoc.py check --doc %s`."
+                % (err, doc_arg))
+    if n == 0:
+        return "gate: PASSES (0 blocking findings in the whole doc)."
+    return ("gate: REFUSES - %d blocking finding(s) in the whole doc (%s). See `orchdoc.py "
+            "check --doc %s`." % (n, ", ".join("%s=%d" % kv for kv in sorted(by.items())),
+                                  doc_arg))
 
 
 def _entry_section_num(e):
@@ -376,8 +401,16 @@ def cmd_done(args):
     if st["i"] >= len(st["steps"]):
         st["finished"] = True
         save(args.doc, st)
-        print("§%s accepted. ALL %d SECTION(S) DONE."
-              % (step["section"], len(st["steps"])))
+        gl = gate_line(doc, args.doc)
+        if gl.startswith("gate: PASSES"):
+            print("§%s accepted. ALL %d SECTION(S) DONE. %s"
+                  % (step["section"], len(st["steps"]), gl))
+        else:
+            print("§%s accepted. ALL %d SECTION(S) DONE, BUT THE SWEEP IS NOT COMPLETE."
+                  % (step["section"], len(st["steps"])))
+            print("  %s" % gl)
+            print("  Each section's progress is recorded. Fix the findings in your own sections")
+            print("  and report the rest to the doc's owner; do not call this sweep done.")
         print()
         print("  ⚠ The sweep is not finished until it has been audited by someone who did")
         print("    not do it. Your own pass cannot find what you never thought to look for.")
@@ -405,10 +438,54 @@ def cmd_status(args):
         tag = "no-change" if r["outcome"] == "no-change" else "changed"
         print("  §%-5s %-10s %s" % (r["section"], tag,
                                          (r.get("report") or r.get("because"))[:72]))
+    if st["finished"]:
+        print("  " + gate_line(pathlib.Path(st["path"]), args.doc))
     if not st["finished"]:
         cur = st["steps"][st["i"]]
         print("  §%-5s CURRENT    %s" % (cur["section"], cur["title"]))
     return 0
+
+
+AUDIT_FULL_READ_MAX_LINES = 5000
+AUDIT_FULL_READ_MAX_BYTES = 400000
+AUDIT_SAMPLE = 40               # entries sampled when a doc is over the limit
+
+
+def audit_size_note(doc):
+    """The sentence that tells the auditor how much of the doc to read, from its real size."""
+    raw = doc.read_bytes()
+    nbytes = len(raw)                       # the size on disk, CRLF line ends included
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()                         # a final newline ends the last line; it adds none
+    if len(lines) <= AUDIT_FULL_READ_MAX_LINES and nbytes <= AUDIT_FULL_READ_MAX_BYTES:
+        return "Read it in full (%d lines, %d bytes)." % (len(lines), nbytes)
+    heads = [(i, od.SECTION_RE.match(l).group(1)) for i, l in enumerate(lines)
+             if od.SECTION_RE.match(l)]
+    rows = []
+    if not heads:
+        rows.append("    (this doc has no numbered sections, so (a) cannot apply: use (b))")
+    elif heads[0][0] > 0:
+        # The lines above the first numbered section hold the doc's purpose and its standing
+        # warnings; an audit by section must be able to be given them too.
+        rows.append("    before the first section  lines 1-%d" % heads[0][0])
+    for k, (i, num) in enumerate(heads):
+        end = heads[k + 1][0] if k + 1 < len(heads) else len(lines)
+        rows.append("    section %-5s lines %d-%d" % (num, i + 1, end))
+    return (
+        "THIS DOC IS TOO LARGE TO READ IN FULL: %d lines, %d bytes (limit %d lines or %d\n"
+        "  bytes). Do not read it top to bottom and do not claim you did. Audit ONE of these:\n"
+        "    (a) by section: you were given one section; read every line of it and no other,\n"
+        "        and say which. Several lanes, one per section, cover the doc.\n"
+        "    (b) by a stated sample: every OPEN entry on the human's plate, plus %d other\n"
+        "        entries chosen by a rule you state first (for example the %d most recently\n"
+        "        opened), and no others.\n"
+        "  Sections and line ranges:\n%s\n"
+        "  Your report must state exactly what you read and what you did not, and must not\n"
+        "  say the document is complete; at most it says the part you read is."
+        % (len(lines), nbytes, AUDIT_FULL_READ_MAX_LINES, AUDIT_FULL_READ_MAX_BYTES,
+           AUDIT_SAMPLE, AUDIT_SAMPLE, "\n".join(rows)))
 
 
 def cmd_audit(args):
@@ -451,7 +528,8 @@ YOUR ONE QUESTION:
 
 THE DOCUMENT
   {path}
-  Read it in full. Run these yourself and do not take anyone's word for their output:
+  {size_note}
+  Run these yourself and do not take anyone's word for their output:
     python <scripts>/orchdoc.py review --doc {doc}
     python <scripts>/orchdoc.py check  --doc {doc}
 
@@ -492,8 +570,11 @@ REPORT AS: a numbered list. For each item - what the evidence shows, where the d
 it (or that it does not), and the specific fix. If the document is genuinely complete, say so
 plainly and NAME WHAT YOU CHECKED to establish it. A clean audit that did not name its evidence
 is worth nothing - it is indistinguishable from not having looked.
+
+END THE REPORT WITH "READ / NOT READ": the line ranges and entry ids you actually opened, and
+the ranges and ids you did not. Claiming a read you did not do is worse than a short audit.
 """.format(name=doc.name, path=doc, doc=args.doc, base=(base or "<none>"), tip=tip,
-           stamp=st.get("baseline_stamp", ""))
+           stamp=st.get("baseline_stamp", ""), size_note=audit_size_note(doc))
 
     if args.lane:
         print("# INDEPENDENT AUDIT - a separate worker, with the step reports withheld.")
@@ -710,14 +791,17 @@ def _names_blocker(entry):
     return bool(BLOCKER_RE.search(od.without_attested_by(entry["body"])))
 
 
-OPTION_ENTRY_RE = re.compile(r"^[DQ]\d")
+OPTION_ENTRY_RE = re.compile(r"^[DQT]\d")
 
 
 def is_human_option(entry):
-    """True when `entry` is an open D or Q entry owned by the human, so its boxes are options."""
-    return bool(entry and OPTION_ENTRY_RE.match(entry["id"])
-                and od.status_of(entry["body"]) not in od.TERMINAL_STATUS
-                and od.owner_is_human(entry["body"]))
+    """True when the seed skips every box in `entry`.
+    """
+    if not (entry and OPTION_ENTRY_RE.match(entry["id"])):
+        return False
+    if od.status_of(entry["body"]) in od.TERMINAL_STATUS:
+        return True
+    return bool(od.owner_is_human(entry["body"]))
 
 
 def doc_boxes(text, name):
@@ -1503,14 +1587,21 @@ def land_file(root, rel, data, message, ref=None, attempts=3, before_push=None):
                 return True, "already on %s at %s" % (ref, pinned[:10]), pinned
             return False, "%s already exists on %s with other content - not overwritten" % (
                 rel, ref), None
-        idx = pathlib.Path(tempfile.gettempdir()) / (
-            "fresh-sweep-%d-%d.index" % (os.getpid(), attempt))
+        try:
+            idx = od.temp_index_path("fresh-sweep-%d-%d.index" % (os.getpid(), attempt))
+        except OSError as ex:
+            return False, "could not make the scratch index folder (%s)" % str(ex)[:120], None
         env = dict(os.environ, GIT_INDEX_FILE=str(idx))
         try:
             if idx.exists():
                 idx.unlink()
-            g(["read-tree", pinned], env)
-            g(["update-index", "--add", "--cacheinfo", "100644,%s,%s" % (blob, rel)], env)
+            for step, a in (("read-tree", ["read-tree", pinned]),
+                            ("update-index", ["update-index", "--add", "--cacheinfo",
+                                              "100644,%s,%s" % (blob, rel)])):
+                rc, _, err = g(a, env)
+                why = od.git_step_error(step, rc, err)
+                if why:
+                    return False, "could not build the commit: %s" % why, None
             rc, tree, err = g(["write-tree"], env)
             if rc != 0 or not tree:
                 return False, "could not write the tree (%s)" % (err[:100] or "no reason"), None

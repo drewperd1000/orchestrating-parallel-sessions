@@ -104,6 +104,10 @@ def isolate(prefix="sandbox-", keep=False):
     # note as the human must not inherit them.
     for var in ("ORCHDOC_ME", "CLAUDECODE", "ORCHDOC_LANE"):
         os.environ.pop(var, None)
+    # orchdoc's second reader (E-DECIDESELF) calls headless Claude on each new ask to
+    # the human. A test sandbox makes no model call; a test that wants a verdict sets
+    # ORCHDOC_ASK_CLASSIFIER=stub:<verdict> itself.
+    os.environ["ORCHDOC_ASK_CLASSIFIER"] = "off"
     if not keep:
         atexit.register(_remove_tree, str(root))
     return root

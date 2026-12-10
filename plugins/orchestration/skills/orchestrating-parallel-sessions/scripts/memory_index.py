@@ -120,7 +120,19 @@ def render_rows(rows, codes=None, hooks=True, style="path"):
     return NL.join(out)
 
 
-CODES_FILE = "codes.json"   # lives in <MEMDIR>/m/, tracked in the memory repo
+def links_in_text_order(r):
+    """r's links in the order the rendered line shows them: by where each `{n}` slot first
+    appears in the template, not by slot number.
+    """
+    tpl = r["template"]
+
+    def at(l):
+        i = tpl.find("{%d}" % l["pos"])
+        return (i if i >= 0 else len(tpl), l["pos"])
+    return sorted(r["links"], key=at)
+
+
+CODES_FILE = "codes.json"  # lives in <MEMDIR>/m/, tracked in the memory repo
 LOCK_WAIT = 60.0            # seconds a build waits for another build's code-table lock
 
 
@@ -1156,7 +1168,7 @@ def hand_rows(rows, disk_text, table):
 
 
 COLD_FILE = "Memory2.md"     # the cold-storage overflow index; a note listed there is parked on purpose
-_NOT_NOTES = ("MEMORY.md", "MEMORY-CODES.md", COLD_FILE)
+_NOT_NOTES = ("MEMORY.md", "MEMORY-CODES.md", COLD_FILE, "README.md")
 MEMORY_CHAR_LIMIT = 24000
 
 
@@ -1632,7 +1644,7 @@ def cmd_verify_codes(a):
     rows, problems = collect_from_notes()
     # a carried hand row is part of the index a build writes (see `hand_rows`)
     rows = merge_hand_rows(rows, hand_rows(rows, b, {"assigned": table, "retired": retired}))
-    want = [(l["title"], l["target"]) for r in rows for l in r["links"]]
+    want = [(l["title"], l["target"]) for r in rows for l in links_in_text_order(r)]
     got = [(t, table.get(c)) for t, c in refs]
     unresolved = [(t, c) for t, c in refs if c not in table]
     nums = sorted(int(c) for c in list(table) + list(retired))
@@ -1761,10 +1773,10 @@ def cmd_hooks(a):
     for p in problems:
         print("[warn] %s" % p)
     todo = []
-    for r in rows:
+    for num, r in enumerate(rows, start=1):
         if len(r["links"]) < 2:
             continue
-        if want and r["row"] not in want:
+        if want and num not in want:
             continue
         parts = re.split(r"\{(\d+)\}", r["template"])
         annotated = set()
@@ -1779,13 +1791,13 @@ def cmd_hooks(a):
             fm, _ = split_frontmatter(io.open(p, encoding="utf-8",
                                               errors="replace").read())
             draft = first_clause(fm_get_block(fm, "description"), a.budget)
-            todo.append({"row": r["row"], "pos": l["pos"], "target": l["target"],
+            todo.append({"row": r["row"], "num": num, "pos": l["pos"], "target": l["target"],
                          "title": l["title"], "draft": draft})
     got = [t for t in todo if t["draft"]]
     print("%d note(s) in scope, %d with a usable draft, %d needing one written"
           % (len(todo), len(got), len(todo) - len(got)))
     for t in todo:
-        print("   %d.%-2d %-34s %s" % (t["row"], t["pos"], t["title"][:34],
+        print("   %3d %s.%-2d %-34s %s" % (t["num"], t["row"], t["pos"], t["title"][:34],
                                        t["draft"] or "<< NEEDS A HAND-WRITTEN HOOK >>"))
     if not a.write:
         print()
@@ -1800,7 +1812,7 @@ def cmd_hooks(a):
         fm, _ = split_frontmatter(txt)
         occs = read_index(fm)[0] or []
         for t in ts:
-            at = "%d.%d" % (t["row"], t["pos"])
+            at = "%s.%d" % (t["row"], t["pos"])
             for o in occs:
                 if o.get("at") == at:
                     o["hook"] = t["draft"]

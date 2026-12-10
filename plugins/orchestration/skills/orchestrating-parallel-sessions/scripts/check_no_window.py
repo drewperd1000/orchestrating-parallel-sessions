@@ -263,6 +263,10 @@ def main(argv=None):
         except SyntaxError as ex:
             unparsed.append("%s: does not parse (%s) - NOT CHECKED" % (label, ex.msg))
             continue
+        except (RecursionError, MemoryError) as ex:
+            unparsed.append("%s: too deeply nested to parse (%s) - NOT CHECKED"
+                            % (label, type(ex).__name__))
+            continue
         findings += f
         escapes += e
 
@@ -274,9 +278,11 @@ def main(argv=None):
         for label, line, msg in escapes:
             print("%s:%d: [escape] %s" % (label, line, msg))
     files_hit = sorted({f[0] for f in findings})
-    print("check_no_window: %d file(s) checked, %d finding(s) in %d file(s), "
+    print("check_no_window: %d file(s) checked%s, %d finding(s) in %d file(s), "
           "%d escape(s) honoured%s"
-          % (len(sources), len(findings), len(files_hit), len(escapes),
+          % (len(sources) - len(unparsed),
+             (", %d NOT CHECKED (named above)" % len(unparsed)) if unparsed else "",
+             len(findings), len(files_hit), len(escapes),
              "" if a.escapes or not escapes else " (list them with --escapes)"))
     if findings:
         print("  Every process a tool launches must be invisible - a console window over "

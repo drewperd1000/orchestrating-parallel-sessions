@@ -6,6 +6,7 @@
 <!-- route-tags: lane spawn sublane launch claude -p marker credential shell bash PATH -->
 
     python <scripts>/lane_spawn.py "<seed>" --model haiku --allowedTools Bash
+    python <scripts>/lane_spawn.py selftest     (built-in cases; never starts a lane)
 
     env -u CLAUDE_CODE_OAUTH_TOKEN claude -p "Reply with exactly: OK" --model haiku
       -> Failed to authenticate: OAuth session expired and could not be refreshed
@@ -99,7 +100,133 @@ def read_token():
         return ""
 
 
+def spawn_refusal(environ):
+    """(exit code, message) when the session whose environment is `environ` may not start a
+    sublane, or None when it may. Reads `environ` and nothing else: no id is allocated, no token
+    read and nothing written, so `selftest` drives it with environments of its own."""
+    parent = (environ.get("ORCHDOC_LANE") or "").strip()
+    if not parent:
+        return 2, ("lane_spawn: no ORCHDOC_LANE in this session's environment.\n"
+                   "    Only a marked lane spawns sublanes. If you are an orchestrator starting a\n"
+                   "    TOP-LEVEL lane, pick its id (<m> is the next number you have not used) and launch with\n"
+                   "      env ORCHDOC_LANE=o<N>L<m> claude -p \"<seed>\" ...")
+    if not LANE_RE.match(parent):
+        return 2, "lane_spawn: ORCHDOC_LANE=%r is not a lane id" % parent
+
+    if not (environ.get(MAY_SPAWN_ENV) or "").strip():
+        return 3, ("lane_spawn: %s was not granted spawn capability, so it may not start a sublane.\n"
+                   "    A lane is a LEAF by default. If this lane genuinely needs\n"
+                   "    to fan out, the lane that launched it must pass --may-spawn.\n"
+                   "\n"
+                   "    FINISH WHAT NEEDS NO SUBLANE, then report to your orchestrator with the exact\n"
+                   "    seed you still need run. A fresh lane can be launched with the grant." % parent)
+    return None
+
+
+def child_env(environ, child, token, may_spawn):
+    """The sublane's environment: a copy of `environ` carrying the child's marker, the credential
+    when there is one, and the spawn grant only when this launch gives it."""
+    env = dict(environ)
+    env["ORCHDOC_LANE"] = child
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+
+    env.pop(MAY_SPAWN_ENV, None)
+    if may_spawn:
+        env[MAY_SPAWN_ENV] = "1"
+    return env
+
+
+def launch_command(args, child):
+    """The sublane's command line, from the parsed `args`, with the child's marker on it."""
+    return ["claude", "-p", args.seed, "--model", args.model,
+            "--allowedTools", args.allowedTools, "--permission-mode", args.permission_mode,
+            "--name", "ORCHDOC_LANE=%s" % child]
+
+
+def selftest():
+    """`lane_spawn.py selftest`: the spawn gate's refusals and its pass, the sublane's environment
+    and command line, and the fingerprint, on built-in cases. Exit 0 when every case holds;
+    otherwise each case that did not, then "selftest FAILED", and exit 1.
+    """
+    import types
+    bad, count, started = [], [0], []
+
+    def expect(label, got, want):
+        count[0] += 1
+        if got != want:
+            bad.append("%s: got %r, wanted %r" % (label, got, want))
+
+    def no_process(*a, **k):
+        started.append(a[0] if a else k.get("args"))
+        raise RuntimeError("lane_spawn selftest: a process was about to start")
+
+    real_popen = subprocess.Popen
+    subprocess.Popen = no_process
+    try:
+        lane, sub = "o99L1", "o99L1.2"
+        for label, environ, code in (
+                ("no marker", {}, 2),
+                ("a blank marker", {"ORCHDOC_LANE": "   "}, 2),
+                ("an orchestrator's id, which is not a lane id", {"ORCHDOC_LANE": "o99"}, 2),
+                ("a lane with no grant", {"ORCHDOC_LANE": lane}, 3),
+                ("a lane whose grant is blank", {"ORCHDOC_LANE": lane, MAY_SPAWN_ENV: "  "}, 3),
+                ("a sublane with no grant", {"ORCHDOC_LANE": sub}, 3)):
+            refusal = spawn_refusal(environ)
+            expect("the gate refuses %s" % label, refusal and refusal[0], code)
+        refusal = spawn_refusal({}) or (0, "")
+        expect("the refusal with no marker says so", "no ORCHDOC_LANE" in refusal[1], True)
+        refusal = spawn_refusal({"ORCHDOC_LANE": lane}) or (0, "")
+        expect("the refusal with no grant names the lane", lane in refusal[1], True)
+        expect("the gate passes a granted lane",
+               spawn_refusal({"ORCHDOC_LANE": lane, MAY_SPAWN_ENV: "1"}), None)
+        expect("the gate passes a granted sublane",
+               spawn_refusal({"ORCHDOC_LANE": " %s " % sub, MAY_SPAWN_ENV: "1"}), None)
+
+        parent_env = {"ORCHDOC_LANE": lane, MAY_SPAWN_ENV: "1", "KEEP": "kept"}
+        before = dict(parent_env)
+        env = child_env(parent_env, sub, "not-a-real-token", False)
+        expect("the child carries its own marker", env.get("ORCHDOC_LANE"), sub)
+        expect("the child does not inherit the grant", MAY_SPAWN_ENV in env, False)
+        expect("the child gets the credential", env.get("CLAUDE_CODE_OAUTH_TOKEN"),
+               "not-a-real-token")
+        expect("the rest of the environment passes through", env.get("KEEP"), "kept")
+        expect("the parent's environment is left as it was", parent_env, before)
+        env = child_env(parent_env, sub, "", True)
+        expect("--may-spawn hands the grant on", env.get(MAY_SPAWN_ENV), "1")
+        expect("with no credential, none is set", "CLAUDE_CODE_OAUTH_TOKEN" in env, False)
+
+        args = types.SimpleNamespace(seed="a seed", model="haiku", allowedTools="Read",
+                                     permission_mode="dontAsk")
+        expect("the command line", launch_command(args, sub),
+               ["claude", "-p", "a seed", "--model", "haiku", "--allowedTools", "Read",
+                "--permission-mode", "dontAsk", "--name", "ORCHDOC_LANE=%s" % sub])
+
+        expect("an empty secret has no fingerprint", fingerprint(""), "")
+        mark = fingerprint("not-a-real-token")
+        expect("a fingerprint is the first 8 hex of the SHA-256", mark,
+               hashlib.sha256(b"not-a-real-token").hexdigest()[:8])
+        expect("a fingerprint is not part of the secret", mark in "not-a-real-token", False)
+    except Exception as ex:      # noqa: BLE001 - a crash is a failed case, reported as one
+        bad.append("the cases stopped: %s: %s" % (type(ex).__name__, ex))
+    finally:
+        subprocess.Popen = real_popen
+    expect("no process was started", started, [])
+    for line in bad:
+        print("  [FAIL] %s" % line)
+    if bad:
+        print("lane_spawn selftest FAILED: %d of %d case(s)" % (len(bad), count[0]))
+        return 1
+    print("lane_spawn selftest passed: %d case(s), no process started" % count[0])
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # `selftest` alone runs the built-in cases. It is read before the parser, which would take the
+    # word for a seed, and before the environment, so the selftest cannot start a lane.
+    if argv == ["selftest"]:
+        return selftest()
     ap = argparse.ArgumentParser(description="Launch a marked sublane.")
     ap.add_argument("seed", help="the sublane's prompt")
     ap.add_argument("--model", default="haiku")
@@ -119,42 +246,16 @@ def main(argv=None):
                          "leaf unless you say otherwise.")
     args = ap.parse_args(argv)
 
-    parent = (os.environ.get("ORCHDOC_LANE") or "").strip()
-    if not parent:
-        print("lane_spawn: no ORCHDOC_LANE in this session's environment.\n"
-              "    Only a marked lane spawns sublanes. If you are an orchestrator starting a\n"
-              "    TOP-LEVEL lane, pick its id (<m> is the next number you have not used) and launch with\n"
-              "      env ORCHDOC_LANE=o<N>L<m> claude -p \"<seed>\" ...", file=sys.stderr)
-        return 2
-    if not LANE_RE.match(parent):
-        print("lane_spawn: ORCHDOC_LANE=%r is not a lane id" % parent, file=sys.stderr)
-        return 2
-
-    if not (os.environ.get(MAY_SPAWN_ENV) or "").strip():
-        print("lane_spawn: %s was not granted spawn capability, so it may not start a sublane.\n"
-              "    A lane is a LEAF by default. If this lane genuinely needs\n"
-              "    to fan out, the lane that launched it must pass --may-spawn.\n"
-              "\n"
-              "    FINISH WHAT NEEDS NO SUBLANE, then report to your orchestrator with the exact\n"
-              "    seed you still need run. A fresh lane can be launched with the grant." % parent,
-              file=sys.stderr)
-        return 3
+    refusal = spawn_refusal(os.environ)
+    if refusal:
+        print(refusal[1], file=sys.stderr)
+        return refusal[0]
+    parent = os.environ["ORCHDOC_LANE"].strip()
 
     child = args.id or allocate(parent)
-
-    env = dict(os.environ)
-    env["ORCHDOC_LANE"] = child
     token = read_token()
-    if token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-
-    env.pop(MAY_SPAWN_ENV, None)
-    if args.may_spawn:
-        env[MAY_SPAWN_ENV] = "1"
-
-    cmd = ["claude", "-p", args.seed, "--model", args.model,
-           "--allowedTools", args.allowedTools, "--permission-mode", args.permission_mode,
-           "--name", "ORCHDOC_LANE=%s" % child]
+    env = child_env(os.environ, child, token, args.may_spawn)
+    cmd = launch_command(args, child)
 
     out = None
     if args.log:

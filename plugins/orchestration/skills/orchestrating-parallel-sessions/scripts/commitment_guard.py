@@ -181,10 +181,11 @@ def other_repo_git(repo, *a):
         return ""
 
 
-def binary_staged():
-    """Staged paths git itself calls binary: `-` in both columns of `git diff --numstat`.
+def binary_staged(rev=None):
+    """Staged paths git itself calls binary: `-` in both columns of `git diff --numstat`
+    (against HEAD, or against `rev` when given).
     """
-    rc, out, _ = git("diff", "--cached", "--numstat", "-z")
+    rc, out, _ = git(*(["diff", "--cached", "--numstat", "-z"] + ([rev] if rev else [])))
     if rc != 0:
         return set()
     found, toks, i = set(), out.split("\0"), 0
@@ -321,15 +322,56 @@ def _find(old_parts, new_parts):
 def weakened(old_text, new_text):
     """[(label, removed_line)] - lines that left a commitment region, or got shorter.
     """
-    old = {lab: body for lab, body in regions(old_text)}
-    new = {lab: body for lab, body in regions(new_text)}
-    hits = []
-    for lab, body in old.items():
-        if lab not in new:
-            hits.append((lab, "the entire commitment region was removed"))
+    return [(key[0], why) for key, _line, why in _weakened(old_text, new_text)]
+
+
+def _keyed(text):
+    """{(label, n): body}: n counts earlier regions with the same label.
+    """
+    out, seen = {}, {}
+    for lab, body in regions(text):
+        n = seen.get(lab, 0)
+        seen[lab] = n + 1
+        out[(lab, n)] = body
+    return out
+
+
+# A line that starts a list item, heading or quote begins a new statement, as a blank line does.
+_BLOCK_START_RE = re.compile(r"^\s*(?:[-*+#>]|\d+[.)])\s")
+
+
+def _joined(body):
+    """A region's lines as one text, for finding a promise whose words a rewrap moved onto two
+    lines. A line break carries no meaning in a paragraph of JSX, HTML or markdown, so it is a
+    space here; a blank line or the start of a list item, heading or quote does end a statement,
+    so it becomes a full stop, which _marks_kept refuses inside a promise.
+    """
+    out, gap = [], False
+    for line in body:
+        if not line.strip():
+            gap = True
             continue
-        kept = [l.strip() for l in new[lab] if l.strip()]
+        if out and (gap or _BLOCK_START_RE.match(line)):
+            out.append(".")
+        out.append(line.strip())
+        gap = False
+    return "\n".join(out)
+
+
+def _weakened(old_text, new_text):
+    """[(key, old_line, why)]: weakened() with the region key and the stripped old line, so
+    hits from two comparisons can be matched. old_line is None when the whole region went.
+    """
+    old, new = _keyed(old_text), _keyed(new_text)
+    hits = []
+    for key, body in old.items():
+        lab = key[0]
+        if key not in new:
+            hits.append((key, None, "the entire commitment region was removed"))
+            continue
+        kept = [l.strip() for l in new[key] if l.strip()]
         kept_parts = [_parts(k) for k in kept]
+        whole = _parts(_joined(new[key]))
         for line in body:
             s = line.strip()
             if not s:
@@ -339,15 +381,86 @@ def weakened(old_text, new_text):
             if not core:
                 continue
             found = {_find(old_parts, k) for k in kept_parts}
+            if "kept" not in found:
+                # Rewrapped: the old line's words now run across a line break.
+                found.add(_find(old_parts, whole))
             if "kept" in found:
                 continue
             if "stop moved" in found:
-                hits.append((lab, "SAME WORDS, BUT A MARK THAT CHANGES THEIR MEANING: %s" % s[:50]))
+                hits.append((key, s, "SAME WORDS, BUT A MARK THAT CHANGES THEIR MEANING: %s"
+                             % s[:50]))
                 continue
             shorter = [k for k in kept if k and _plain(k) and _plain(k) in core]
-            hits.append((lab, ("SHORTENED to %r: %s" % (shorter[0][:40], s[:60])) if shorter
+            hits.append((key, s, ("SHORTENED to %r: %s" % (shorter[0][:40], s[:60])) if shorter
                          else ("REMOVED: %s" % s[:70])))
     return hits
+
+
+def merge_heads():
+    """The commits being merged in, from MERGE_HEAD (several lines for an octopus merge).
+    Empty when this is not a merge commit or the file cannot be read."""
+    rc, out, _ = git("rev-parse", "--git-path", "MERGE_HEAD")
+    if rc != 0 or not out.strip():
+        return []
+    p = pathlib.Path(out.strip())
+    if not p.is_absolute():
+        p = pathlib.Path(ROOT) / p
+    try:
+        return [ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").split("\n")
+                if ln.strip()]
+    except OSError:
+        return []
+
+
+def _at(rev, path):
+    """The text of path at rev, or None when git cannot show it."""
+    rc, out, _ = git("show", "%s:%s" % (rev, path.replace("\\", "/")))
+    return out if rc == 0 else None
+
+
+def _merge_base(a, b):
+    """git merge-base a b, or None when git cannot give one."""
+    rc, out, _ = git("merge-base", a, b)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+ORIGIN_MAIN = "refs/remotes/origin/main"
+
+
+def _on_origin_main(rev):
+    """True when rev is already an ancestor of origin/main, False when it is not, None when
+    this cannot be told (no origin/main ref, or git gave an error).
+    """
+    rc, _out, _err = git("rev-parse", "--verify", "--quiet", ORIGIN_MAIN + "^{commit}")
+    if rc != 0:
+        return None
+    rc, _out, err = git("merge-base", "--is-ancestor", rev, ORIGIN_MAIN)
+    if rc == 0:
+        return True
+    if rc == 1 and not err.strip():
+        return False
+    return None
+
+
+def _ruled_elsewhere(hit, path, ours, side, base):
+    """True when `side` (one parent of the merge) made this weakening and `ours` (the other
+    parent) did not: base held the line, side weakened it, and ours still has it as base did.
+    """
+    if base is None:
+        return False
+    texts = [_at(r, path) for r in (ours, side, base)]
+    if any(x is None for x in texts):
+        return False
+    t_ours, t_side, t_base = texts
+    by_ours = {(k, l) for k, l, _w in _weakened(t_ours, t_side)}
+    by_base = {(k, l) for k, l, _w in _weakened(t_base, t_side)}
+    if hit[1] is not None and hit in by_ours and hit in by_base:
+        return True
+    key = hit[0]
+    if (key, None) in by_ours and (key, None) in by_base:
+        mine, then = _keyed(t_ours).get(key), _keyed(t_base).get(key)
+        return mine is not None and mine == then
+    return False
 
 
 def check(msg_path=None):
@@ -367,7 +480,13 @@ def check(msg_path=None):
         elif status[:1] == "D":
             deleted.add(path)
         staged.append(path)
-    if not staged:
+    # (merged-in commit, merge base with HEAD or None). A merge that keeps HEAD's tree stages
+    # nothing against HEAD and can still drop what the other branch holds, so it is checked.
+    bases = []
+    for mh in merge_heads():
+        rcb, outb, _ = git("merge-base", "HEAD", mh)
+        bases.append((mh, outb.strip() if rcb == 0 and outb.strip() else None))
+    if not staged and not bases:
         return 0
 
     markers = []
@@ -378,6 +497,13 @@ def check(msg_path=None):
         except OSError:
             markers = []
     bad = []
+    trust, denied = {}, {}
+
+    def trusted(mh):
+        if mh not in trust:
+            trust[mh] = _on_origin_main(mh)
+        return trust[mh] is True
+
     binary = binary_staged()
     for rel in staged:
         if rel in binary:
@@ -395,7 +521,44 @@ def check(msg_path=None):
             if rc3 != 0:
                 print("[commitment] could not read %s from the index: NOT checked." % rel)
                 continue
-        bad +=[(rel, lab, why) for lab, why in weakened(head, new)]
+        for key, line, why in _weakened(head, new):
+            # A merge brings in what the other branch did. Its ruled change was checked when it
+            # was committed there, and the merge message has no reason to repeat the marker.
+            by = [mh for mh, base in bases
+                  if _ruled_elsewhere((key, line), was.get(rel, rel), "HEAD", mh, base)]
+            if [mh for mh in by if trusted(mh)]:
+                continue
+            denied.update((mh, trust[mh]) for mh in by)
+            bad.append((rel, key[0], why))
+
+    for mh, base in bases:
+        rc4, out4, _ = git("diff", "--cached", "--name-status", "-z", "--no-renames", mh)
+        if rc4 != 0:
+            continue
+        toks = out4.split("\0")
+        mh_binary = binary_staged(mh)
+        while len(toks) > 1:
+            status, rel = toks.pop(0), toks.pop(0)
+            if rel in mh_binary:
+                continue
+            theirs = _at(mh, rel)
+            if theirs is None or not OPEN_RE.search(theirs):
+                continue                                      # nothing of theirs to weaken
+            new = "" if status[:1] == "D" else _at("", rel)   # ":path" is the index
+            if new is None:
+                print("[commitment] could not read %s from the index: NOT checked." % rel)
+                continue
+            for key, line, why in _weakened(theirs, new):
+                if _ruled_elsewhere((key, line), rel, mh, "HEAD", base):
+                    continue
+                by = [other for other, _b in bases if other != mh
+                      and _ruled_elsewhere((key, line), rel, mh, other, _merge_base(mh, other))]
+                if [other for other in by if trusted(other)]:
+                    continue
+                denied.update((other, trust[other]) for other in by)
+                hit = (rel, key[0], "against the merged-in %s: %s" % (mh[:10], why))
+                if hit not in bad:
+                    bad.append(hit)
 
     if not bad:
         n = sum(1 for rel in staged
@@ -429,6 +592,18 @@ def check(msg_path=None):
         print("            commitment: %s" % lab)
         print("            %s" % why)
     print()
+    for mh, state in denied.items():
+        if state is None:
+            print("          The merged-in commit %s made this change, but origin/main could"
+                  % mh[:10])
+            print("          not be read, so that commit was not trusted.")
+            print("          Fetch origin and commit again: git fetch origin, then git commit")
+            print("          (the merge is still in progress).")
+        else:
+            print("          The merged-in commit %s made this change, but it is not on" % mh[:10])
+            print("          origin/main, so it is checked as if committed here.")
+            print("          Put the ruling in this message, or merge it once origin/main has it.")
+        print()
     print("          ⛔ A doc describing BEHAVIOUR is corrected to match the code.")
     print("             A doc describing a PROMISE is a spec - a mismatch is a BUG")
     print("             REPORT AGAINST THE CODE, not a wording problem.")

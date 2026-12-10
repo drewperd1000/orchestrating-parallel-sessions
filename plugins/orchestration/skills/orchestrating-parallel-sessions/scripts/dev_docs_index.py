@@ -158,6 +158,7 @@ def harvest(base=None, skipped=None):
                        and not private_folders.is_link(os.path.join(root, d))
                        and not _in_other_worktree(os.path.join(root, d))
                        and not _is_gitless_lane_dir(root, d)
+                       and not _is_lane_leftover(root, d)
                        and not cloud_layout.is_generated_copy(os.path.join(root, d))]
             for f in files:
                 if not f.endswith(".md"):
@@ -270,6 +271,55 @@ def _is_gitless_lane_dir(parent, name):
         return not (Path(parent) / name / ".git").exists()
     except OSError:
         return False
+
+
+LANE_FOLDER_NAME = re.compile(r"(?:^|[-_.])(?:wt|o\d+L\d+)(?=$|[-_.])")
+_TRACKED_TOPS = {}
+
+
+def _declared_stores():
+    """The nested product repos facets_vocabulary.json declares; [] when it cannot be read."""
+    try:
+        raw = json.loads((Path(__file__).resolve().parent
+                          / "facets_vocabulary.json").read_text(encoding="utf-8"))
+        return [n for n in raw.get("nested_repos", []) if n]
+    except Exception:
+        return []
+
+
+def _tracked_top_folders(top):
+    """The top-level folders (os.path.normcase'd names) that hold a file the repo at `top`
+    tracks, or None when git cannot list them. One `git ls-files` per repo, cached."""
+    key = os.path.normcase(os.path.abspath(str(top)))
+    if key not in _TRACKED_TOPS:
+        names = None
+        try:
+            import subprocess
+            r = subprocess.run(["git", "-C", str(top), "--no-optional-locks", "ls-files", "-z"],
+                               capture_output=True, timeout=60, creationflags=flags())
+            if r.returncode == 0:
+                names = {os.path.normcase(n.split("/", 1)[0])
+                         for n in r.stdout.decode("utf-8", errors="replace").split("\0")
+                         if "/" in n}
+        except Exception:
+            names = None
+        _TRACKED_TOPS[key] = names
+    return _TRACKED_TOPS[key]
+
+
+def _is_lane_leftover(parent, name):
+    """True for a lane folder with no `.git` in a repo's top folder (see LANE_FOLDER_NAME)."""
+    if not LANE_FOLDER_NAME.search(name):
+        return False
+    try:
+        if (Path(parent) / name / ".git").exists() or not (Path(parent) / ".git").exists():
+            return False
+    except OSError:
+        return False
+    if os.path.normcase(name) in {os.path.normcase(s) for s in _declared_stores()}:
+        return False
+    tracked = _tracked_top_folders(parent)
+    return tracked is not None and os.path.normcase(name) not in tracked
 
 
 def _in_other_worktree(path):
@@ -420,13 +470,8 @@ def _missing_declared_stores():
     nothing else, so every nested product repo is missing and the generator sees a corpus less
     than half the size with no indication anything is wrong.
     """
-    try:
-        raw = json.loads((Path(__file__).resolve().parent
-                          / "facets_vocabulary.json").read_text(encoding="utf-8"))
-        repos = [n for n in raw.get("nested_repos", []) if n]
-    except Exception:
-        return []                        # no vocabulary, no claim - the count check still runs
-    return [r for r in repos if not (WS / r).is_dir()]
+    # No vocabulary, no claim: _declared_stores() is then [] and the count check still runs.
+    return [r for r in _declared_stores() if not (WS / r).is_dir()]
 
 
 def main():
@@ -478,7 +523,7 @@ def main():
                                                               key=lambda kv: -kv[1])[:8]))
 
     stores_missing = _missing_declared_stores()
-    old_rows = len(re.findall(r"^- \*\*", old or "", re.M))
+    old_rows = len(re.findall(r"^[ \t]*- \*\*", old or "", re.M))
     shrink = old_rows - len(arts)
     if a.write and not a.allow_shrink and (stores_missing or shrink > 0):
         print("\ndev-docs index: REFUSING to write - this looks like a PARTIAL TREE.")
@@ -666,6 +711,72 @@ def selftest():
         t("a `*-worktrees/<lane>/` folder with NO `.git` is skipped",
           "x-worktrees/nogit/todo.md" not in _got)
 
+        import subprocess as _sp
+        _ws3 = _tmp / "ws3"
+        _ws3.mkdir()
+        try:
+            _git_ok = _sp.run(["git", "init", "-q", str(_ws3)], capture_output=True, timeout=60,
+                              creationflags=flags()).returncode == 0
+        except Exception:
+            _git_ok = False
+        if not _git_ok:
+            print("  NOTE: git could not make a temporary repo here; the nested-repo cases are skipped")
+        else:
+            try:
+                for rel in ("docs/real.md",                       # a plain docs folder
+                            "product-app/todo.md",            # a declared store, .git DIR
+                            "wt-o99L4/todo.md",                   # a linked worktree, .git FILE
+                            "nostalgic-hermann-495856/todo.md",   # the same, no lane name
+                            ".wt-o99L5-x/todo.md",                # lane folders, no .git at all
+                            "app-o99L6/todo.md",
+                            "product-app-wt-o99L9/todo.md",
+                            "legal-research-o99L7/notes.md",      # lane id, committed folder
+                            "orch/o99L8-report/deep.md",          # lane id, not at the top
+                            "store-wt-o99L3/todo.md"):            # lane-like declared store
+                    (_ws3 / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (_ws3 / rel).write_text(_mark, encoding="utf-8")
+                (_ws3 / "product-app" / ".git").mkdir()
+                for _wt in ("wt-o99L4", "nostalgic-hermann-495856"):
+                    (_ws3 / _wt / ".git").write_text(
+                        "gitdir: C:/nowhere/.git/worktrees/%s\n" % _wt, encoding="utf-8")
+                _added = _sp.run(["git", "-C", str(_ws3), "add", "legal-research-o99L7/notes.md"],
+                                 capture_output=True, timeout=60, creationflags=flags())
+                _saved = (globals()["WS"], globals()["MEM"], globals()["_declared_stores"])
+                try:
+                    globals()["WS"], globals()["MEM"] = _ws3, _ws3 / "no-memory-here"
+                    globals()["_declared_stores"] = lambda: ["product-app", "store-wt-o99L3"]
+                    _got3 = sorted(Path(a["path"]).relative_to(_ws3).as_posix()
+                                   for a in harvest())
+                finally:
+                    globals()["WS"], globals()["MEM"], globals()["_declared_stores"] = _saved
+                t("CONTROL: a plain docs folder is still harvested", "docs/real.md" in _got3)
+                t("a declared nested repo (a `.git` folder) is still harvested",
+                  "product-app/todo.md" in _got3)
+                t("a linked worktree (a `.git` file) is skipped, lane name or not",
+                  "wt-o99L4/todo.md" not in _got3
+                  and "nostalgic-hermann-495856/todo.md" not in _got3)
+                t("lane folders with no `.git` in the top folder are skipped",
+                  not any(g.endswith("todo.md") and g.split("/")[0] in
+                          (".wt-o99L5-x", "app-o99L6", "product-app-wt-o99L9")
+                          for g in _got3))
+                t("a committed top-level folder with a lane id is still harvested",
+                  _added.returncode == 0 and "legal-research-o99L7/notes.md" in _got3)
+                t("a lane-id folder below the top level is still harvested",
+                  "orch/o99L8-report/deep.md" in _got3)
+                t("a declared store is never skipped, even with a lane-like name",
+                  "store-wt-o99L3/todo.md" in _got3)
+                t("the whole harvest is exactly the five kept files", _got3 == sorted([
+                    "docs/real.md", "product-app/todo.md", "legal-research-o99L7/notes.md",
+                    "orch/o99L8-report/deep.md", "store-wt-o99L3/todo.md"]))
+            finally:
+                # git makes its object files read-only, which rmtree below cannot delete.
+                for _r, _ds, _fs in os.walk(_ws3):
+                    for _f in _fs:
+                        try:
+                            os.chmod(os.path.join(_r, _f), 0o600)
+                        except OSError:
+                            pass
+
         _out = Path(_tf.mkdtemp(prefix="ddi-out-"))
         _links = []
         try:
@@ -705,7 +816,7 @@ def selftest():
             else:
                 t("nothing is harvested through a junction to private-feedback",
                   not any(g.startswith("aliases/") for g in _got2))
-                t("the walk follows no junction, even to a plain folder",
+                t("the walk follows no junction, even to a plain folder (failed before)",
                   not any(g.startswith("plain_link/") for g in _got2))
                 t("the whole harvest is the one ordinary file", _got2 == ["docs/real.md"])
         finally:

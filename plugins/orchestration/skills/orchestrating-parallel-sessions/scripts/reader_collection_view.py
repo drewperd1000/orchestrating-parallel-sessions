@@ -320,6 +320,50 @@ def find_text(m):
                                      m.get("title")) if x).lower()
 
 
+def _has_kinds(c):
+    """False when the collection has no version rule: every file then has the default kind
+    "draft" only because a kind is required, so showing it would label every document wrongly."""
+    return getattr(c, "parse_fn", None) is not None or (c.version_rule or {}).get("type") != "none"
+
+
+#: An inline code span (kept as written; it cannot cross a blank line) or an HTML comment.
+#: The code span is tried first at each position, so `<!-- x -->` written in backticks stays.
+_COMMENT_RE = re.compile(r"(?P<code>(?P<tick>`+)(?:(?!\n[ \t]*\n).)*?(?<!`)(?P=tick)(?!`))"
+                         r"|<!--.*?-->", re.S)
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _strip_comments(chunk):
+    return _COMMENT_RE.sub(lambda m: m.group("code") or "", chunk)
+
+
+def strip_html_comments(text):
+    """`text` without HTML comments (`<!-- route-tags: ... -->`), which the Markdown renderer
+    escapes and so shows as body text. Fenced code blocks and inline code spans are left as
+    written, so a comment shown as an example inside one stays. An unterminated `<!--` is left
+    as text: hiding everything after it would hide the rest of the document."""
+    out, buf, fence = [], [], None
+    def flush():
+        if buf:
+            out.append(_strip_comments("".join(buf)))
+            del buf[:]
+    for line in text.splitlines(True):
+        m = _FENCE_RE.match(line)
+        if fence is None:
+            if m:
+                flush(); fence = m.group(1); out.append(line)
+            else:
+                buf.append(line)
+        else:
+            out.append(line)
+            # A closing fence is the same character, at least as long, with nothing after it.
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not line[m.end():].strip()):
+                fence = None
+    flush()
+    return "".join(out)
+
+
 def _kind_label(c, kind):
     for k in c.kinds:
         if k["id"] == kind:
@@ -498,11 +542,12 @@ class Views:
         stage = (' <span class="cl-badge%s">%s</span>' % (
             " cl-final" if m["final"] else "", _e(m["stage"]["label"])) if m["stage"] else (
             ' <span class="cl-badge cl-final">final</span>' if m["final"] else ""))
+        kb = '<span class="kb k-%s">%s</span>' % (_e(m["kind"]), _e(label)) if _has_kinds(c) else ""
         return ('<a class="cl-row" href="%s" aria-current="%s" data-find="%s"><span class="nm">%s</span>%s'
-                '<span class="kb k-%s">%s</span>%s</a>' % (
+                '%s%s</a>' % (
                     _e(_href(c.id, "p", m["rel"])),
                     "true" if sel is not None and sel["rel"] == m["rel"] else "false",
-                    _e(find_text(m)), _e(m["stem"]), ver, _e(m["kind"]), _e(label), stage))
+                    _e(find_text(m)), _e(m["stem"]), ver, kb, stage))
 
     def _intro(self, ent, listing, errors):
         c = ent.collection
@@ -529,8 +574,10 @@ class Views:
     def _doc(self, ent, listing, f):
         c = ent.collection
         text, why = self._read(f)
-        head = ['<div class="cl-page"><div class="cl-dir">%s</div><h2>%s <span class="kb k-%s">%s</span>' % (
-            _e(f["dir"] or c.name), _e(f["stem"]), _e(f["kind"]), _e(_kind_label(c, f["kind"])))]
+        kb = (' <span class="kb k-%s">%s</span>' % (_e(f["kind"]), _e(_kind_label(c, f["kind"])))
+              if _has_kinds(c) else "")
+        head = ['<div class="cl-page"><div class="cl-dir">%s</div><h2>%s%s' % (
+            _e(f["dir"] or c.name), _e(f["stem"]), kb)]
         if f["stage"]:
             head.append(' <span class="cl-badge%s">%s</span>' % (
                 " cl-final" if f["final"] else "", _e(f["stage"]["label"])))
@@ -553,7 +600,7 @@ class Views:
         if text is None:
             return "".join(head) + '<div class="cl-err">%s</div></div>' % _e(why)
         if f["name"].lower().endswith((".md", ".markdown")) and self.md is not None:
-            body = self.md(text)
+            body = self.md(strip_html_comments(text))
         else:
             body = "<pre>%s</pre>" % _e(text)
         return "".join(head) + '<div class="cl-text">%s</div>%s</div>' % (body, self._notes(ent, f))
@@ -697,7 +744,7 @@ document.addEventListener("click",function(ev){
 })();
 """
 
-#: Two edits to the page's main script so a `#c/<id>/...` hash opens a collection page. Applied
+#: Edits to the page's main script so a `#c/<id>/...` hash opens a collection page. Applied
 #: only when a collection exists, so a workspace without one gets the page byte for byte as before.
 JS_PATCHES = (
     ('  var p=h.split("/");\n  if(docOf(p[0])===SCRIPTS){',
@@ -710,6 +757,21 @@ JS_PATCHES = (
     ('b.setAttribute("aria-current",b.getAttribute("data-doc")===doc?"true":"false");',
      'b.setAttribute("aria-current",b.getAttribute("data-doc")===(doc.indexOf("c/")===0?'
      'doc.split("/").slice(0,2).join("/"):doc)?"true":"false");'),
+    ('b.getAttribute("data-doc")!=="emails"; });',
+     'b.getAttribute("data-doc")!=="emails"&&b.getAttribute("data-doc").indexOf("c/")!==0; });'),
+    # A collection page has no OrchDoc entries: no empty-state message, no instruction bar (an
+    # instruction would be written to an OrchDoc named after the collection path).
+    ('nm.classList.toggle("hid",shown!==0);',
+     'nm.classList.toggle("hid",shown!==0||view==="c"||String(view).indexOf("c/")===0);'),
+    ('view==="rule"){return;}',
+     'view==="rule"||view==="c"||String(view).indexOf("c/")===0){return;}'),
+    # The middle column's filter chips and "N shown" count filter OrchDoc entries; a collection
+    # page has none, so they read "0 shown". Hidden there, shown again on any other page.
+    ('countEl.textContent=shown===total?(total+" shown"):(shown+" of "+total+" shown");',
+     'countEl.textContent=shown===total?(total+" shown"):(shown+" of "+total+" shown");'
+     'var collV=String(view).indexOf("c/")===0||view==="c";countEl.classList.toggle("hid",collV);'
+     '[].forEach.call(document.querySelectorAll(".rail-mid .filters"),function(f){'
+     'f.classList.toggle("hid",collV);});'),
 )
 
 
@@ -718,9 +780,11 @@ def patch_js(js):
     that a patch no longer applies (a test calls this, so a change to the script cannot pass).
     The Reader catches the raise, says it on stderr and serves the page without the collection
     view, so a mismatch never stops the page."""
-    for old, new in JS_PATCHES:
-        if js.count(old) != 1:
-            raise ValueError("the page script no longer contains the text the collection route patches")
+    for i, (old, new) in enumerate(JS_PATCHES):
+        n = js.count(old)
+        if n != 1:
+            raise ValueError("JS_PATCHES[%d]: the page script contains its anchor text %d times "
+                             "(it must be exactly once): %r" % (i, n, old[:80]))
         js = js.replace(old, new)
     return js
 

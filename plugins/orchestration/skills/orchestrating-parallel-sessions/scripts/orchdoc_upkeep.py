@@ -34,7 +34,7 @@ except ImportError:  # a partial delivery must not take the tool down
 
 # The codes this module can emit. None of them is blocking - see the docstring.
 CODES = ("W-PLATEOWNER", "W-HUMANLINE", "W-NEWERSIBLING", "W-RULEDNOTLANDED",
-         "W-ONEWAYCITE", "W-NOSUBITEMS", "W-UNIDENTIFIED", "W-UNNUMBERED", "W-SWEEPOPEN",
+         "W-ONEWAYCITE", "W-NOSUBITEMS", "W-NOCLASS", "W-UNIDENTIFIED", "W-UNNUMBERED", "W-SWEEPOPEN",
          "W-TITLEHIDESASK", "W-EXTERNALCLAIM", "W-UPKEEPCRASH")
 
 DOC_SLUG_RE = re.compile(r"^ORCHESTRATOR-DECISIONS-(o\d+)\.md$")
@@ -680,6 +680,27 @@ def check_no_subitems(d):
     return out
 
 
+def check_no_class(d):
+    """W-NOCLASS: a live W entry with neither a `**Class:**` letter nor a human `**Priority:**`.
+    """
+    try:
+        import priority as _prio
+    except ImportError:          # a partial delivery must not take the tool down
+        return []
+    od, out = d.od, []
+    for e in d.entries:
+        if not _is_live(e, od) or not re.match(r"^W\d", e["id"]):
+            continue
+        if _prio.class_of(e["body"]):
+            continue
+        out.append(od.Finding(
+            "W-NOCLASS", e["line"],
+            "%s is %s with no `**Class:**` line and no the human priority choice, so the work queue "
+            "counts it as C" % (e["id"], od.status_of(e["body"])),
+            "add `**Class:** B|C|D - <reason>` under the Status line (A is only the human's NOW)"))
+    return out
+
+
 H3_RE = re.compile(r"^###(?!#)\s+(.*)$")
 H12_RE = re.compile(r"^#{1,2}(?!#)\s+(.*)$")
 
@@ -1009,6 +1030,7 @@ CHECKS = (
     ("P7", check_ruled_not_landed),
     ("P8", check_one_way_cite),
     ("P9a", check_no_subitems),
+    ("noclass", check_no_class),
     ("P9b", check_unidentified),
     ("P9c", check_unnumbered),
     ("sweep-open", check_sweep_open),

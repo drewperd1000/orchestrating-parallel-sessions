@@ -45,13 +45,14 @@ TOOLS = ["orchdoc.py", "pause_cues.py", "reader_full_rewrite.py", "script_note_s
          # landing - which means an unmirrored copy does not FAIL, it silently skips: gate
          # 5 never fires and the plate falls back to id order. That is the quietest way for
          # a shipped tool to be inert.
-         "priority.py", "bold_wall.py",
+         "priority.py", "bold_wall.py", "wall_of_text.py",
          "render_orchdoc_reader.py", "no_window.py", "localhost_write_gate.py",
          "reader_scripts.py", "secret_patterns.py", "done_feed.py", "shared_state.py",
          "orchdoc_upkeep.py", "sandbox_env.py", "training_header.py", "hook_context.py",
          "reader_landing.py", "reader_compare.py", "script_notes.py", "reader_priority.py",
          "copy_guard.py", "ingress_taint.py",
          "reader_status.py",
+         "box_instruct.py",
          "reader_restart.py",
          "private_folders.py", "leftover_files.py",
          "file_script.py", "rule_codes_index.py",
@@ -59,10 +60,19 @@ TOOLS = ["orchdoc.py", "pause_cues.py", "reader_full_rewrite.py", "script_note_s
          "orchdoc_ids.py",
          "reader_library_runner.py",
          "checkout_lookup.py",
+         "include_parts.py",
          "mentions.py", "facets.py", "corpus.py", "memory_index.py", "sweep_read.py",
          "batch_approval.py", "git_guard.py", "orchdoc_config.py", "reader_docs.py", "reader_emails.py",
          "reader_text.py",
-         "publish_scrub.py", "generated_writes.py"]
+         "publish_scrub.py", "generated_writes.py",
+         "reader_collection_view.py", "reader_collections.py", "reader_collections_library.py",
+         "reader_token_js.py",
+         ]
+
+OPTIONAL_IMPORTS = {
+    "rule_registry.py": "names the workspace owner and its own rule-book files",
+    "hook_mode.py": "reads this workspace's hook-modes.json; commit warns without it",
+}
 
 COMPANIONS = {"mentions.py": ["route.py", "knowledge_gate.py", "knowledge_pages.py"],
               "facets.py": ["route.py", "knowledge_gate.py", "knowledge_pages.py"],
@@ -75,9 +85,14 @@ COMPANIONS = {"mentions.py": ["route.py", "knowledge_gate.py", "knowledge_pages.
               "batch_approval.py": ["render_orchdoc_reader.py"],
               "git_guard.py": ["orchdoc.py"],
               "publish_scrub.py": ["orchdoc_publish.py"],
-              "generated_writes.py": ["knowledge_pages.py"]}
+              "generated_writes.py": ["knowledge_pages.py"],
+              "reader_collection_view.py": ["render_orchdoc_reader.py"],
+              "reader_collections.py": ["render_orchdoc_reader.py", "reader_collection_view.py"],
+              "reader_collections_library.py": ["render_orchdoc_reader.py", "reader_scripts.py",
+                                                "reader_collections.py"],
+              "reader_token_js.py": ["render_orchdoc_reader.py"]}
 
-PARTS = {"orchdoc.py": "orchdoc_parts"}
+PARTS = {"orchdoc.py": "orchdoc_parts", "render_orchdoc_reader.py": "reader_parts"}
 
 SKILL_CANON = HOME / ".claude/plugins/marketplaces/<your-marketplace>/plugins/<your-skills-plugin>/skills"
 SKILL_CACHE = HOME / ".claude/plugins/cache/<your-marketplace>/<your-skills-plugin>"
@@ -378,11 +393,27 @@ def _shipped(tool):
     A tracked tool no copy has ever held is left as "(no mirrored copy)": it may be
     workspace-only, and writing it into the cache would publish what nobody shipped. The
     full MIRRORS list is read even under --cache-only, because the marketplace is where a
-    newly shipped tool appears first."""
-    for _label, root in MIRRORS:
-        if root.exists() and _find(root, tool):
+    newly shipped tool appears first.
+    """
+    roots = []
+    for label, root in MIRRORS:
+        if label == CACHE_LABEL:
+            roots += [SKILL_CACHE, _live_cache_dir()]
+        else:
+            roots.append(root)
+    for root in roots:
+        if root is not None and root.exists() and _find(root, tool):
             return True
     return False
+
+
+def _search_root(label, root):
+    """The folder survey() searches for copies of a tool in this mirror, or None for none."""
+    if label == CACHE_LABEL:
+        root = _live_cache_dir()
+    if root is None or not root.exists():
+        return None
+    return root
 
 
 def survey(from_worktree=False, mirrors=None):
@@ -392,14 +423,15 @@ def survey(from_worktree=False, mirrors=None):
     _forget_walks()
     used = MIRRORS if mirrors is None else mirrors
     anchors = [(label, d) for label, root in used for d in _anchor_dirs(label, root)]
+    searched = [(label, r) for label, r in ((lb, _search_root(lb, rt)) for lb, rt in used)
+                if r is not None]
     for tool in TOOLS:
         src = CANON / tool
         if not src.exists():
             continue
         copies = []
-        for label, root in used:
-            if root.exists():
-                copies += [(label, _file_digest(p), p) for p in _find(root, tool)]
+        for label, root in searched:
+            copies += [(label, _file_digest(p), p) for p in _find(root, tool)]
         if copies or _shipped(tool) or any(_shipped(i) for i in COMPANIONS.get(tool, ())):
             for label, d in anchors:
                 p = d / tool

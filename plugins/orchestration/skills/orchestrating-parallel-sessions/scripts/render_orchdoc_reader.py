@@ -15,6 +15,7 @@ import queue
 import re
 import subprocess
 import time
+_IMPORT_T0 = time.monotonic()
 try:
     from no_window import NO_WINDOW
 except ImportError:  # a partial delivery must not take the tool down
@@ -48,7 +49,10 @@ def _reader_gate(*args, **kw):
 
 
 import orchdoc  # noqa: E402
+import box_instruct
+import reader_token_js as TOKEN_JS  # noqa: E402 - the token refresh both pages emit
 import reader_text as TEXT  # noqa: E402 - search matching and the line diff, needed by every Reader
+import reader_status as _rs_todo
 import secret_patterns  # noqa: E402
 try:
     import reader_scripts as SCRIPTS  # noqa: E402
@@ -328,15 +332,97 @@ def _class_of(body):
     return _p.class_of(body)
 
 
+def _level_of(body):
+    """Cheap for the many entries with no such line (one substring test).
+    """
+    if "**Priority:**" not in (body or ""):
+        return None
+    try:
+        import priority as _p
+        return _p.level_info(body)
+    except Exception:
+        return None
+
+
 def entry_hash(i):
     """`/revs/<doc>` gives one per entry and `/entry/<doc>/<id>` gives that entry's, so the page
     can tell that an entry it just showed is the one a later `/revs` answer is about (see
     entryPatch).
     """
+    return entry_hash_with_media(entry_hash_base(i), entry_media_refs(i))
+
+
+def entry_hash_base(i):
     import hashlib
-    shown = dict((k, v) for k, v in i.items() if k != "line")
+    shown = dict((k, v) for k, v in i.items()
+                 if k != "line" and not (k == "prio_level" and v is None))
     return hashlib.sha1(json.dumps(shown, sort_keys=True, default=str)
                         .encode("utf-8")).hexdigest()[:12]
+
+
+def _entry_strings(v, out):
+    """Every string inside a modelled entry (its fields, nested lists and dicts)."""
+    if isinstance(v, str):
+        out.append(v)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _entry_strings(x, out)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _entry_strings(x, out)
+
+
+_MEDIA_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+_MEDIA_CODE_RE = re.compile(r"`([^`\n]{1,400})`")
+
+
+def entry_media_refs(i):
+    """Sorted; [] for an entry with none. Over-collecting is harmless: each is only stat-ed.
+    """
+    strs = []
+    _entry_strings(dict((k, v) for k, v in i.items() if k != "line"), strs)
+    refs = set()
+    for t in strs:
+        if "](" not in t and "[image:" not in t and "`" not in t:
+            continue
+        for m in _IMG_RE.finditer(t):
+            refs.add(m.group(2))
+        for m in IMAGE_MARK_RE.finditer(t):
+            refs.add(m.group(1))
+        for m in _MEDIA_LINK_RE.finditer(t):
+            if _is_audio_path(m.group(1)):
+                refs.add(m.group(1))
+        for m in _MEDIA_CODE_RE.finditer(t):
+            if _is_audio_path(m.group(1)):
+                refs.add(m.group(1))
+    return sorted(refs)
+
+
+def media_state(refs):
+    """One stat per reference. `_safe_img_src` draws a file only when it resolves, so this string
+    changing is exactly 'the entry now draws differently'."""
+    out = []
+    for u in refs:
+        try:
+            p = resolve_media(u)[0]
+            if p is None and _is_audio_path(u):
+                p = _audio_src_from_code(u)   # an absolute path under the workspace
+            out.append("1" if p else "0")
+        except Exception:
+            out.append("x")
+    return "".join(out)
+
+
+def entry_hash_with_media(base, refs):
+    """Still exact: all-present gives `base`, any missing file gives a different value per pattern.
+    """
+    if not refs:
+        return base
+    state = media_state(refs)
+    if state == "1" * len(refs):
+        return base
+    import hashlib
+    return hashlib.sha1((base + "|" + state).encode("utf-8")).hexdigest()[:12]
 
 
 def build_doc_model(slug, path):
@@ -405,6 +491,8 @@ def build_doc_model(slug, path):
             "status": status,
             "sclass": "open" if _nbox else status_class(status),
             "open_boxes": _nbox,
+            "todo_left": (_rs_todo.todo_boxes_left(e["body"])
+                          if _rs_todo.is_todo(eid) and not e.get("archived") else 0),
             "owner": orchdoc.owner_text(e["body"]) or "",
             "plate": on_humans_plate(e),
             "archived": bool(e.get("archived")),
@@ -423,6 +511,7 @@ def build_doc_model(slug, path):
             "ins_count": len(_ins.get(eid) or []),
             "prio_choice": _choice_of(e["body"]) or "",
             "prio_class": _class_of(e["body"]) or "",
+            "prio_level": _level_of(e["body"]),
             "today_tag": "",
         })
     _tagged = {}
@@ -847,7 +936,7 @@ def render_rules_view(xref=None):
     return "".join(nav), "".join(body)
 
 
-def audit_xrefs(index):
+def audit_xrefs(index, between=None):
     """Every reference in every entry body, and what became of it.
 
     Returns (counts, unresolved): counts keyed 'ok'/'archived'/'blind'/'dead', and unresolved
@@ -861,6 +950,8 @@ def audit_xrefs(index):
     targets = XrefTargets(index, record=True)
     for d in index:
         for it in d["entries"]:
+            if between is not None:
+                between()
             del targets.record[:]
             md_to_html(it["md"], targets)
             for verdict, doc, eid in targets.record:
@@ -1364,6 +1455,9 @@ _HR_RE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
 _ULI_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _OLI_RE = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
 _BOX_RE = re.compile(r"^\[([ xX])\]\s*(.*)$")
+_LABEL_LINE_RE = re.compile(r"^(?:\*\*)?[A-Za-z][A-Za-z ]{0,20}:(?:\*\*)?$")
+# A line that opens with Current: or Proposed: is a label line, with or without text after it.
+_CUR_PROP_RE = re.compile(r"^(?:\*\*)?(?:Current|Proposed)\b[^:\n]{0,12}:")
 _QUOTE_RE = re.compile(r"^\s*&gt;\s?(.*)$")
 # An HTML comment is markup, not prose - GitHub and Obsidian both hide it. These docs use it
 # for orchdoc's generated-region markers and for provenance notes, so DROPPING it would lose
@@ -1505,9 +1599,13 @@ def _render_md_block(lines, xref=None, line0=None, dd=False):
     starts. `dd` turns on dropdown painting. Both default off, which is the OrchDoc render."""
     out, stack, para, i, blank = [], [], [], 0, False
     pstart = [0]
-    sub = [None, ""]
+    sub = [None, "", ""]
 
-    def submark(t):
+    def submark(t, nested=""):
+        if not orchdoc.box_asks_for_approval(html.unescape(t), nested):
+            if not re.sub(r"~~.*?~~", "", html.unescape(t)).strip():
+                return ""
+            return '<span class="subdo" data-sub="%s"></span>' % t
         return '<span class="subap" data-sub="%s"></span>' % t
 
     def at(k):
@@ -1570,14 +1668,17 @@ def _render_md_block(lines, xref=None, line0=None, dd=False):
 
         q = _QUOTE_RE.match(ln)
         if q:
-            flush_all()
+            in_item = (bool(stack) and len(ln) - len(ln.lstrip()) >= 2 and i > 0
+                       and bool(lines[i - 1].strip()))
+            if not in_item:
+                flush_all()
             qb, q0 = [], i
             while i < len(lines):
                 qm = _QUOTE_RE.match(lines[i])
                 if qm:
                     qb.append(qm.group(1))
                     i += 1
-                elif lines[i].strip() and not _ULI_RE.match(lines[i]):
+                elif lines[i].strip() and not in_item and not _ULI_RE.match(lines[i]):
                     qb.append(lines[i].strip())
                     i += 1
                 else:
@@ -1620,8 +1721,9 @@ def _render_md_block(lines, xref=None, line0=None, dd=False):
             out.append("<li%s%s>%s" % (cls, at(i), text))
             sub[0] = None
             if mark:
-                out.append(submark(mark))
-                sub[0], sub[1] = len(out) - 1, mark
+                nested = orchdoc.box_nested_text(lines, i)
+                out.append(submark(mark, nested))   # "" for a box that asks nothing; see submark
+                sub[0], sub[1], sub[2] = len(out) - 1, mark, nested
             i += 1
             continue
 
@@ -1638,9 +1740,14 @@ def _render_md_block(lines, xref=None, line0=None, dd=False):
                 out.insert(sub[0], " " + inl(ln.strip()))
                 sub[0] += 1
                 sub[1] += " " + ln.strip()
-                out[sub[0]] = submark(sub[1])
+                out[sub[0]] = submark(sub[1], sub[2])
             else:
-                out.append(" " + inl(ln.strip()))
+                nxt = lines[i + 1] if i + 1 < len(lines) else ""
+                is_label = _CUR_PROP_RE.match(ln.strip()) or (
+                    _LABEL_LINE_RE.match(ln.strip()) and _QUOTE_RE.match(nxt))
+                brk = "<br>" if is_label and not (
+                    out and out[-1].endswith("</blockquote>")) else " "
+                out.append(brk + inl(ln.strip()))
             i += 1
             continue
 
@@ -1963,6 +2070,12 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .mk-undo{margin:.35rem 0 .5rem;padding:.35rem .7rem;border:1px solid var(--line);
   border-radius:8px;background:var(--panel);font-size:.82rem;color:var(--mut)}
 .mk-undo .nbtn{margin-left:.4rem}
+.mk-override{margin:.35rem 0 .5rem;padding:.55rem .75rem;border:1px solid #c0563f;
+  border-radius:8px;background:var(--panel);font-size:.84rem}
+.mk-override .mk-why{margin:0 0 .45rem;color:var(--ink)}
+.mk-override .mk-open{margin:0 0 .45rem 1.1rem;padding:0;color:var(--mut)}
+.mk-override .mk-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.3rem 0}
+.mk-override .nbtn[disabled]{opacity:.45;cursor:not-allowed}
 .tag.prio-a{background:var(--gold);color:#241d0c;border-color:var(--gold)}
 .tag.prio-d{text-decoration:line-through}
 .today-add{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:0 0 1.2rem;
@@ -2017,6 +2130,18 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 
 .tag.pnow{background:var(--gold);color:#241d0c;border-color:var(--gold)}
 .tag.pwhy{opacity:.7;font-weight:400;letter-spacing:0}
+.tag.lv-critical{background:#b3261e;color:#fff;border-color:#b3261e}
+.tag.lv-high{background:#c26a00;color:#fff;border-color:#c26a00}
+.tag.lv-prop{background:transparent;border-style:dashed;font-weight:400;letter-spacing:0}
+.tag.lv-prop.lv-critical{color:#e8645c;border-color:#b3261e}
+.tag.lv-prop.lv-high{color:#e39a45;border-color:#c26a00}
+.tag.lv-prop.lv-now{color:var(--gold)}
+.plv{font-size:.7em;font-weight:700;margin-left:.3em;padding:0 .3em;border-radius:3px;color:#fff}
+.plv.lv-now{background:var(--gold);color:#241d0c}
+.plv.lv-critical{background:#b3261e}.plv.lv-high{background:#c26a00}
+.plv.lv-prop{background:transparent;border:1px dashed currentColor}
+.plv.lv-prop.lv-critical{color:#e8645c}.plv.lv-prop.lv-high{color:#e39a45}
+.psort{margin:.4em 0 .7em;font-size:.85em;opacity:.85}
 
 .legend{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin:0 0 1.1rem;max-width:62rem}
 .legend .tag{cursor:help}
@@ -2134,9 +2259,15 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .nbtn.danger{color:var(--open);border-color:var(--openline)}
 .nbtn[disabled]{opacity:.55;cursor:default}
 
-.subap .nbtn{margin-left:.5rem;padding:.1rem .45rem;font-size:.68rem;vertical-align:baseline}
+.box-ins{display:block;margin:.35rem 0 .5rem}
+.box-ins textarea{width:100%;min-height:4rem;box-sizing:border-box}
+.sub-instruct{opacity:.85}
+.subap .nbtn,.subdo .nbtn{margin-left:.5rem;padding:.1rem .45rem;font-size:.68rem;vertical-align:baseline}
+
+.nbtn.mk-wait{opacity:1;background:var(--line);color:var(--mut);border-color:var(--line);
+  filter:grayscale(1)}
 @media (max-width:600px){
-  .subap .nbtn{padding:.1rem .35rem;font-size:.64rem;margin-left:.3rem}
+  .subap .nbtn,.subdo .nbtn{padding:.1rem .35rem;font-size:.64rem;margin-left:.3rem}
   .note-acts .nbtn[data-approve-all]{font-size:.68rem;padding:.2rem .4rem}
 }
 .note-edit{margin:0 0 .6em}
@@ -2704,12 +2835,41 @@ def render_header_controls(it):
     import reader_status as _rs
     if _rs.offer(it):
         for ch in ("done", "superseded"):
+            tip = ("Mark this item %s without asking a session to do it. You are asked to "
+                   "confirm first, and can undo it until the page is reloaded." % _rs.LABEL_FOR[ch])
+            left = it.get("todo_left") or 0 if ch == "done" and _rs.is_todo(it["id"]) else 0
+            wait = (' title="%d box%s still open. Click to close it anyway."'
+                    % (left, " is" if left == 1 else "es are")) if left else ' title="%s"' % tip
             out.append(
-                '<button type="button" class="nbtn mk-btn" data-mark="%s" data-doc="%s" '
-                'data-id="%s" title="Mark this item %s without asking a session to do it. '
-                'You are asked to confirm first, and can undo it until the page is reloaded.">%s'
-                "</button>" % (ch, d, i, _rs.LABEL_FOR[ch], _rs.LABEL_FOR[ch]))
+                '<button type="button" class="nbtn mk-btn%s" data-mark="%s" data-doc="%s" '
+                'data-id="%s" data-title-on="%s"%s>%s'
+                "</button>" % (" mk-wait" if left else "", ch, d, i, tip, wait,
+                               _rs.LABEL_FOR[ch]))
     return '<span class="hdr-acts">%s</span>' % "".join(out)
+
+
+def _lv_class(level):
+    """CSS class suffix that colours Critical and High (the human's and proposed alike)."""
+    return {"Critical": " lv-critical", "High": " lv-high", "NOW": " lv-now"}.get(level or "", "")
+
+
+def render_proposal_badge(lv):
+    """Empty for the human's own mark (the `Priority:` tag covers it) and for an entry with no
+    level. A Critical or High proposal with no valid category is shown as unranked, because
+    it does not rank."""
+    if not lv or lv.get("mine"):
+        return ""
+    lvl = lv["level"]
+    cat = lv.get("category") or ""
+    ranks = lvl not in ("Critical", "High") or bool(cat and lv.get("what"))
+    text = "%s? proposed by %s%s" % (lvl, lv.get("proposer") or "?",
+                                     (", " + cat) if cat else "")
+    if not ranks:
+        text += ", no category, not ranked"
+    title = "%s's proposal, not your mark. %s%s" % (
+        lv.get("proposer") or "An orchestrator", (cat + ": ") if cat else "", lv.get("what") or "")
+    return ('<span class="tag lv-prop%s" title="%s">%s</span>'
+            % (_lv_class(lvl), _esc(title.strip()), _esc(text)))
 
 
 def render_entry_html(it, show_doc=False, xref=None):
@@ -2738,10 +2898,14 @@ def render_entry_html(it, show_doc=False, xref=None):
     if it.get("today"):
         tags.insert(0, render_today_tags(it["today"]))
     if it.get("prio_choice"):
-        tags.append('<span class="tag prio-%s" title="Priority class %s, set by you">'
+        tags.append('<span class="tag prio-%s%s" title="Priority class %s, set by you">'
                     "Priority: %s</span>"
-                    % (_esc(it["prio_class"].lower()), _esc(it["prio_class"]),
-                       _esc(it["prio_choice"])))
+                    % (_esc(it["prio_class"].lower()), _lv_class(it["prio_choice"]),
+                       _esc(it["prio_class"]), _esc(it["prio_choice"])))
+    elif it.get("prio_level"):
+        badge = render_proposal_badge(it["prio_level"])
+        if badge:
+            tags.append(badge)
     tags.append(render_header_controls(it))
     title_html = _esc(plain_title(it["title"]) if it.get("today") or it["kind"] == "N"
                        else it["title"])
@@ -2841,7 +3005,23 @@ def render_nav_item(it, show_doc=False):
            _esc((it["id"] + " " + it["title"]).lower()),
            "done" if done_today else it["sclass"], _esc(lead),
            _esc(plain_title(it["title"]) if it.get("today") or it["kind"] == "N" else it["title"]),
-           '<span class="pin">YOU</span>' if it["plate"] else ""))
+           _nav_level(it) + ('<span class="pin">YOU</span>' if it["plate"] else "")))
+
+
+def _nav_level(it):
+    """Only for those levels, so the rail stays quiet for the rest.
+    """
+    lv = it.get("prio_level")
+    if not lv or lv["level"] not in ("Critical", "High", "NOW"):
+        return ""
+    if not lv["mine"] and lv["level"] in ("Critical", "High") \
+            and not (lv.get("category") and lv.get("what")):
+        return ""                      # a proposal that does not rank gets no chip
+    short = {"Critical": "CRIT", "High": "HIGH", "NOW": "NOW"}[lv["level"]]
+    return ('<span class="plv%s%s" title="%s">%s%s</span>'
+            % (_lv_class(lv["level"]), "" if lv["mine"] else " lv-prop",
+               "Your mark" if lv["mine"] else "Proposed by %s" % _esc(lv.get("proposer") or "?"),
+               short, "" if lv["mine"] else "?"))
 
 
 def render_links_block(model, xref=None):
@@ -2931,7 +3111,17 @@ def render_doc_view(model, xref=None, lazy=False):
     return "".join(nav), "".join(body)
 
 
-def render_plate_view(index, xref=None):
+def render_plate_sort_bar(by_priority):
+    """Plain links to `#plate` and `#plate-priority`, so each is a view of its own (and is kept and
+    reloaded like any other)."""
+    def one(href, label, on):
+        return '<a href="#%s">%s</a>' % (href, ("<b>%s</b>" % label) if on else label)
+    return ('<div class="psort">Sort: %s &middot; %s</div>'
+            % (one("plate", "by document", not by_priority),
+               one("plate-priority", "by priority", by_priority)))
+
+
+def render_plate_view(index, xref=None, by_priority=False):
     """⭐ EVERYTHING WAITING ON THE HUMAN, ACROSS EVERY DOC, IN ONE LIST.
 
     The reason this tool exists. Neither GitHub nor Obsidian can answer "what needs me"
@@ -2959,6 +3149,19 @@ def render_plate_view(index, xref=None):
         body.append('<div class="empty">Nothing is waiting on you.</div>')
     else:
         body.append(render_status_legend())
+
+    body.append(render_plate_sort_bar(by_priority))
+    if by_priority and total:
+        items = [i for d in index for i in d["entries"] if i["plate"]]
+        items.sort(key=lambda i: tuple((i.get("prio_rank") or [9, 0, 0, i["id"]])[:3])
+                   + (i["doc"], i["id"]))
+        nav.append('<div class="sec">by priority &middot; %d</div>' % len(items))
+        body.append('<h2 class="grouphead">All documents, by priority <span class="cnt">'
+                    "&middot; %d waiting</span></h2>" % len(items))
+        for it in items:
+            nav.append(render_nav_item(it, show_doc=True))
+            body.append(render_entry_html(it, show_doc=True, xref=xref))
+        return "".join(nav), "".join(body)
 
     for d in index:
         items = [i for i in d["entries"] if i["plate"]]
@@ -3123,6 +3326,10 @@ def render_doc_rail(index, active, scripts=None, collections=None):
            % ("true" if active == "__plate__" else "false",
               "zero" if not sum(d["plate_count"] for d in index) else "",
               sum(d["plate_count"] for d in index)),
+           '<button type="button" class="dbtn" data-doc="__plateprio__" aria-current="%s" '
+           'title="Everything waiting on you, across every document, strongest priority first">'
+           '<span class="nm">By priority</span></button>'
+           % ("true" if active == "__plateprio__" else "false"),
            '<button type="button" class="dbtn" data-doc="%s" aria-current="%s">'
            '<span class="nm">Do today</span>'
            '<span class="badge %s" id="today-badge">%d</span></button>'
@@ -3853,6 +4060,7 @@ onmessage=function(ev){
   if(m.view){ view=m.view; return; }
   if(m.info){ info=m.info; return; }
   if(m.hidden!==undefined){ hidden=!!m.hidden; hb=Date.now(); return; }
+  if(m.jump){ var j=m.jump; j.last_ended=done.slice(); post(j); return; }
   if(m.start){ stack.push(m.start); if(stack.length>50){ stack.shift(); } return; }
   if(m.end){
     var i=stack.lastIndexOf(m.end); if(i>=0){ stack.splice(i,1); }
@@ -3976,12 +4184,34 @@ function build(kind,en){
      activity:activity(hit,dur),activities:hit.slice(0,6).map(function(h){ return h.name+":"+h.ms; })};
   try{ r.entries=document.querySelectorAll("article.entry").length; r.elements=document.getElementsByTagName("*").length; }catch(x){}
   try{ if(performance.memory){ r.heap_bytes=performance.memory.usedJSHeapSize; } }catch(x){}
+  
+  if(kind==="loaf"){
+    try{
+      var sl=en.styleAndLayoutStart?Math.max(0,e-en.styleAndLayoutStart):0;
+      var rs=en.renderStart?Math.max(0,e-en.renderStart):0;
+      var scr=0; (en.scripts||[]).forEach(function(sc){ scr+=sc.duration||0; });
+      r.script_ms=Math.round(scr); r.style_layout_ms=Math.round(sl);
+      r.render_ms=Math.round(rs); r.blocking_ms=Math.round(en.blockingDuration||0);
+    }catch(x){}
+  }
   if(en.scripts&&en.scripts.length){
-    r.scripts=en.scripts.slice(0,5).map(function(sc){
+    r.scripts=en.scripts.slice().sort(function(a,b){ return (b.duration||0)-(a.duration||0); })
+      .slice(0,5).map(function(sc){
       return {invoker:String(sc.invoker||"").slice(0,120),fn:String(sc.sourceFunctionName||"").slice(0,80),
-              type:String(sc.invokerType||"").slice(0,30),ms:Math.round(sc.duration||0)}; });
+              type:String(sc.invokerType||"").slice(0,30),ms:Math.round(sc.duration||0),
+              forced_layout_ms:Math.round(sc.forcedStyleAndLayoutDuration||0),
+              src:scriptSrc(sc.sourceURL),at:(scriptSrc(sc.sourceURL)==="page"?(sc.sourceCharPosition|0):-1)}; });
   }
   return r;
+}
+function scriptSrc(u){
+  u=String(u||"");
+  if(!u){ return ""; }
+  if(u.indexOf(location.origin+"/")===0||u===location.origin){ return "page"; }
+  var m=/^(chrome|moz|edge|safari-web)-extension:\/\/([^\/]+)/.exec(u);
+  if(m){ return "ext:"+m[2].slice(0,40); }
+  var o=/^([a-z-]+:\/\/[^\/]+)/i.exec(u);
+  return o?o[1].slice(0,60):u.slice(0,20);
 }
 function overlaps(a,b){ return a.start_ms<=b.end_ms+100&&b.start_ms<=a.end_ms+100; }
 function send(){
@@ -4002,6 +4232,8 @@ function note(rec){
     /* The longtask and the long-animation-frame of one stall: one record with both. */
     var p=P.pending;
     if(rec.scripts&&!p.scripts){ p.scripts=rec.scripts; }
+    ["script_ms","style_layout_ms","render_ms","blocking_ms"].forEach(function(k){
+      if(rec[k]!==undefined&&p[k]===undefined){ p[k]=rec[k]; } });
     if(rec.duration_ms>p.duration_ms){ p.duration_ms=rec.duration_ms; }
     p.kind=p.kind===rec.kind?p.kind:"longtask+loaf";
   }else if(!P.pending||rec.duration_ms>=P.pending.duration_ms){ P.pending=rec; }
@@ -4019,6 +4251,30 @@ function watch(type,kind){
 }
 watch("longtask","longtask");
 watch("long-animation-frame","loaf");
+
+var lastInput=0, lastJump=0, tops=typeof WeakMap==="function"?new WeakMap():null;
+["wheel","keydown","pointerdown","touchstart"].forEach(function(ev){
+  window.addEventListener(ev,function(){ lastInput=performance.now(); },{passive:true,capture:true}); });
+document.addEventListener("scroll",function(ev){
+  try{
+    var t=ev.target, el=(t===document||!t||!t.nodeType||t.nodeType===9)?document.scrollingElement:t;
+    if(!el||!tops){ return; }
+    var now=performance.now(), top=el.scrollTop, was=tops.get(el);
+    tops.set(el,top);
+    if(was===undefined){ return; }
+    var far=Math.max(2*(el.clientHeight||0),1500);
+    if(Math.abs(top-was)<far||now-lastInput<1000||now-lastJump<3000){ return; }
+    lastJump=now;
+    var v=view(), hit=names(now-1500,now);
+    var rec={kind:"scrolljump",scroller:String(el.id||el.tagName||"").slice(0,40),
+             from:Math.round(was),to:Math.round(top),height:Math.round(el.scrollHeight||0),
+             view_h:Math.round(el.clientHeight||0),input_age_ms:Math.round(now-lastInput),
+             doc:v.doc,entry:v.id,hidden:!!document.hidden,open_s:Math.round(now/1000),
+             activities:hit.slice(0,8).map(function(h){ return h.name+":"+h.ms; })};
+    /* Through the worker, which adds the last ten Reader functions that ended (any length). */
+    if(WK){ W({jump:rec}); } else { navigator.sendBeacon("/client-perf",JSON.stringify(rec)); }
+  }catch(x){}
+},{passive:true,capture:true});
 }catch(x){}
 })();
 """
@@ -4026,9 +4282,11 @@ watch("long-animation-frame","loaf");
 PERF_JS = PERF_JS_TEMPLATE.replace("__WORKER_SRC__", json.dumps(PERF_WORKER_SRC))
 
 SUB_APPROVE_SHARED_JS = r"""function subKey(t){ return String(t||"").replace(/\s+/g," ").trim(); }
+function subIsTodo(ent){ return /^T\d/.test((ent&&ent.getAttribute("data-id"))||""); }
+function subPrefix(ent){ return subIsTodo(ent)?"DONE: ":"APPROVED: "; }
 function subApproveMarks(ent,skip){
   var marks=[], seen={}, nth={};
-  ent.querySelectorAll(".subap[data-sub]").forEach(function(m){
+  ent.querySelectorAll(subIsTodo(ent)?".subap[data-sub],.subdo[data-sub]":".subap[data-sub]").forEach(function(m){
     if(skip&&skip(m)){return;}
     var k=subKey(m.getAttribute("data-sub")); seen[k]=(seen[k]||0)+1; marks.push(m); });
   return marks.map(function(m){
@@ -4039,16 +4297,34 @@ function subApproveMarks(ent,skip){
   });
 }
 function subApproveBtn(m,txt,on){
-  m.setAttribute("data-send","APPROVED: "+txt);
-  var btn=m.querySelector("button");
+  var todo=subIsTodo(m.closest("article.entry,.entry"));
+  m.setAttribute("data-send",(todo?"DONE: ":"APPROVED: ")+txt);
+  var btn=m.querySelector("button[data-approve-sub]");
   if(!btn){
     btn=document.createElement("button"); btn.type="button";
-    btn.className="nbtn act sub-approve"; btn.setAttribute("data-approve-sub","1");
+    btn.className="nbtn act sub-approve"+(todo?" sub-done":""); btn.setAttribute("data-approve-sub","1");
     m.appendChild(btn);
+    
+    var ib=document.createElement("button"); ib.type="button"; ib.className="nbtn sub-instruct";
+    ib.setAttribute("data-box-instruct","1"); ib.textContent="Instruct";
+    ib.setAttribute("aria-label","Instruct on this box: "+boxPlain(txt));
+    m.appendChild(ib);
   }
-  btn.disabled=on; btn.textContent=on?"Approved \u2713":"Approve";
-  btn.setAttribute("aria-label",(on?"Approved: ":"Approve: ")+txt);
+  btn.disabled=on;
+  if(todo){ btn.textContent=on?"Done \u2713":"Done";
+    btn.setAttribute("aria-label",(on?"Marked done: ":"Mark done: ")+txt); }
+  else{ btn.textContent=on?"Approved \u2713":"Approve";
+    btn.setAttribute("aria-label",(on?"Approved: ":"Approve: ")+txt); }
   return btn;
+}
+
+function subMasterDone(ent,open){
+  if(!subIsTodo(ent)){return;}
+  ent.querySelectorAll('.mk-btn[data-mark="done"]').forEach(function(b){
+    if(open>0){ b.classList.add("mk-wait");
+      b.title=open+" box"+(open===1?" is":"es are")+" still open. Click to close it anyway."; }
+    else{ b.classList.remove("mk-wait");
+      b.title=b.getAttribute("data-title-on")||b.title; } });
 }"""
 
 JS = r"""
@@ -4152,15 +4428,28 @@ function subPaint(ent){
   if(!ent||!NOTE_TOKEN){return;}
   var sec=ent.querySelector(".notes[data-wired]");
   if(!sec){return;}
+  
+  var apall=sec.querySelector("[data-approve-all]");
+  
+  if(apall){ apall.style.display=(!subIsTodo(ent)&&ent.querySelector(".subap[data-sub]:not(.notes .subap)"))?"":"none"; }
   var done={};
   sec.querySelectorAll('.note[data-kind="instruction"] .note-b').forEach(function(b){
     var k=subKey(b.getAttribute("data-raw")||b.textContent); done[k]=1;
     
     if(k.indexOf("Approve: ")===0){ done["APPROVED: "+k.slice(9)]=1; } });
   
+  var pre=subPrefix(ent), open=0;
+  
+  var ticking={}, eDoc=ent.getAttribute("data-doc")||"", eId=ent.getAttribute("data-id")||"";
+  if(subIsTodo(ent)){ obAll().forEach(function(r){
+    if(r.path==="/today"&&r.act==="tick"&&r.doc===eDoc&&r.id===eId){ ticking[subKey(r.box)]=1; } }); }
   subApproveMarks(ent,function(m){ return !!m.closest(".notes"); }).forEach(function(x){
-    subApproveBtn(x.m,x.txt,!!done[subKey("APPROVED: "+x.txt)]);
+    var on=!!done[subKey(pre+x.txt)];
+    if(!on){ open++; }
+    var b=subApproveBtn(x.m,x.txt,on);
+    if(!on&&ticking[subKey(x.m.getAttribute("data-sub"))]){ b.disabled=true; b.textContent="Saving..."; }
   });
+  subMasterDone(ent,open);
 }
 function subPaintAll(){
   pane.querySelectorAll("article.entry").forEach(subPaint);
@@ -4215,12 +4504,25 @@ function docInsWhy(why){
 var DK="claude-orchdoc-reader-draft|", orphans={};
 function draftKey(kind,forId,nid){ return DK+kind+"|"+forId+"|"+(nid||""); }
 function boxKind(b){ return b.classList.contains("instruct")?"instruct":"note"; }
+
+function boxInsSec(box){
+  var ent=box._box!=null&&box.closest?box.closest(".entry"):null;
+  return ent?ent.querySelector(".notes[data-wired]")||ent.querySelector(".notes[data-notes-for]"):null;
+}
 function draftMeta(box){
-  var sec=noteSection(box);
+  var isBox=box._box!=null, sec=isBox?boxInsSec(box):noteSection(box);
   if(!sec){return null;}
-  return {kind:boxKind(box),forId:sec.getAttribute("data-notes-for")||"",
+  return {kind:isBox?"boxins":boxKind(box),forId:sec.getAttribute("data-notes-for")||"",
           doc:sec.getAttribute("data-notes-doc")||"",id:sec.getAttribute("data-notes-id")||"",
-          nid:box.getAttribute("data-nid")||""};
+          nid:isBox?box._box:(box.getAttribute("data-nid")||"")};
+}
+/* The marker of the open box whose text is `raw`, in the entry that holds `sec`, or null. */
+function boxMarkFor(sec,raw){
+  var ent=sec&&sec.closest(".entry"), hit=null;
+  if(!ent){return null;}
+  [].slice.call(ent.querySelectorAll(".subap[data-sub],.subdo[data-sub]")).some(function(x){
+    if(x.getAttribute("data-sub")===raw&&!x.closest(".notes")){ hit=x; return true; } return false; });
+  return hit;
 }
 function draftAll(){
   var out=[];
@@ -4263,6 +4565,8 @@ function draftDel(box){
   draftBar();
 }
 function findBox(sec,kind,nid){
+  if(kind==="boxins"){ var mk=boxMarkFor(sec,nid||"");
+    return mk&&mk._boxEd&&mk._boxEd.parentNode?mk._boxEd:null; }
   var bs=sec.querySelectorAll(".note-edit");
   for(var i=0;i<bs.length;i++){
     if(bs[i].querySelector("textarea")&&boxKind(bs[i])===kind&&
@@ -4285,19 +4589,23 @@ function draftRestore(root){
   draftAll().forEach(function(d){
     var sec=secFor(root,d.forId);
     if(!sec||!sec.getAttribute("data-wired")){return;}
-    var box=findBox(sec,d.kind,d.nid)||(d.kind==="instruct"?instructEditor(sec,true)
+    var isBox=d.kind==="boxins", bmk=isBox?boxMarkFor(sec,d.nid||""):null;
+    if(isBox&&!bmk){  /* the box is gone: the draft bar lists it, with its text */
+      orphans[d.key]="That box is not on "+d.id+" now. Copy your text from here, then Discard, "+
+        "or send it with the entry's own Instruct."; return; }
+    var box=findBox(sec,d.kind,d.nid)||(isBox?boxEditor(bmk,true):d.kind==="instruct"?instructEditor(sec,true)
                                        :noteEditor(sec,d.nid,d.initial,true));
     var ta=box.querySelector("textarea");
     ta.value=d.text; box._initial=d.initial||"";
     if(d.cid){ box._cid=d.cid; box._cidText=d.cidText; }
-    var act=d.kind==="instruct"?"sent":"saved";
-    var msg=(d.nid&&!sec.querySelector('.note[data-nid="'+d.nid+'"]'))
+    var act=d.kind==="instruct"||isBox?"sent":"saved";
+    var msg=(!isBox&&d.nid&&!sec.querySelector('.note[data-nid="'+d.nid+'"]'))
       ? "Restored from this browser. The note you were editing is no longer on this entry, "+
         "so saving it will fail: copy your text, then Cancel."
       : d.pending
       ? "Restored from this browser. The page was reset while this was being "+act+", so it "+
         "may already be in the entry. Check the notes above before you "+
-        (d.kind==="instruct"?"send":"save")+" it again."
+        (act==="sent"?"send":"save")+" it again."
       : "Restored from this browser: you typed this before the page was reset. It is not "+
         act+" yet.";
     var r=box.querySelector(".note-restored");
@@ -4305,7 +4613,7 @@ function draftRestore(root){
             box.insertBefore(r,ta); }
     r.textContent=msg;
     
-    if(d.pending&&d.cid&&!(d.nid&&!sec.querySelector('.note[data-nid="'+d.nid+'"]'))){
+    if(!isBox&&d.pending&&d.cid&&!(d.nid&&!sec.querySelector('.note[data-nid="'+d.nid+'"]'))){
       r.textContent="Restored from this browser. The page was reset while this was being "+act+
         "; checking whether it arrived...";
       nsCheckRestored(d);
@@ -4314,6 +4622,7 @@ function draftRestore(root){
   draftBar();
 }
 function draftLabel(d){
+  if(d.kind==="boxins"){ return "Instruction to "+d.doc+" on a box of "+d.id+": "+boxPlain(d.nid).slice(0,60); }
   return d.kind==="instruct"?"Instruction to "+d.doc+" on "+d.id
     : d.nid?"Edit of note "+d.nid+" on "+d.doc+" "+d.id : "Note on "+d.doc+" "+d.id;
 }
@@ -4420,6 +4729,32 @@ function instructEditor(sec,quiet){
   return box;
 }
 
+function boxFull(r){ return r.box?"Instruction on box: "+String(r.box).replace(/\s+/g," ").trim()+"\n"+r.text:r.text; }
+
+function boxPlain(s){
+  return String(s||"").replace(/\[([^\]]*)\]\([^)]*\)/g,"$1").replace(/\*\*|__|~~|`/g,"")
+    .replace(/(^|[^\w*])\*(?=\S)([^*]*?\S)\*(?![\w*])/g,"$1$2")
+    .replace(/(^|[^\w])_(?=\S)([^_]*?\S)_(?!\w)/g,"$1$2").replace(/\s+/g," ").trim();
+}
+function boxEditor(m,quiet){
+  var had=m._boxEd;
+  if(had&&had.parentNode){ if(!quiet){ had.querySelector("textarea").focus(); } return had; }
+  var raw=m.getAttribute("data-sub")||"", box=document.createElement("div");
+  box.className="note-edit instruct box-ins"; box.setAttribute("data-nid",""); box._initial="";
+  box._box=raw; box._mark=m;
+  var h=document.createElement("div"); h.className="ihead";
+  h.textContent="Instruction on box: "+boxPlain(raw); box.appendChild(h);
+  box.appendChild(document.createElement("textarea"));
+  var acts=document.createElement("div"); acts.className="note-acts";
+  acts.innerHTML='<button type="button" class="nbtn act" data-boxins-send>Send the instruction</button>'+
+    '<button type="button" class="nbtn" data-boxins-cancel>Cancel</button>';
+  box.appendChild(acts);
+  var host=m.closest("li")||m.parentNode; host.appendChild(box);
+  m._boxEd=box;
+  if(!quiet){ box.querySelector("textarea").focus(); }
+  return box;
+}
+
 function instructDone(box,j,forId){
   if(box&&box.parentNode){ box.parentNode.removeChild(box); }
   noteLandingWarnings(forId,(j&&j.nid)||"",j,"Sent");
@@ -4459,21 +4794,11 @@ function noteLandingWarnings(forId,nid,j,verb){
   }
 }
 
-function readTokenFromHtml(h){
-  var m=/var NOTE_TOKEN=("(?:[^"\\]|\\.)*");/.exec(h||"");
-  if(!m){ return ""; }
-  try{ var t=JSON.parse(m[1]); return typeof t==="string"?t:""; }catch(e){ return ""; }
-}
+__TOKEN_REFRESH_SHARED__
 function refreshToken(stale,ok,bad){
-  if(typeof NOTE_TOKEN==="string"&&NOTE_TOKEN&&NOTE_TOKEN!==stale){ ok(NOTE_TOKEN); return; }
-  var left=window.__tokenTries||7, gap=window.__tokenGapMs||3000;
-  function ask(){
-    fetchWithin("/",{cache:"no-store"},FETCH_LOAD_MS,function(r){ return r.text(); })
-      .then(function(h){ var t=readTokenFromHtml(h); if(t){ ok(t); } else{ again(); } },
-            function(){ again(); });
-  }
-  function again(){ if(--left<=0){ bad(); return; } setTimeout(ask,gap); }
-  ask();
+  refreshTokenFrom(typeof NOTE_TOKEN==="string"?NOTE_TOKEN:"",
+    function(){ return fetchWithin("/",{cache:"no-store"},FETCH_LOAD_MS,function(r){ return r.text(); }); },
+    stale,ok,bad);
 }
 window.__refreshToken=refreshToken;
 
@@ -4486,7 +4811,7 @@ function notePost(body,onOk,onErr,path,onWait){
     noteStateSaved(body,p,j);
     if(j&&j.queued&&window.landingPoke){window.landingPoke();}
     onOk(j); }
-  function err(why){ if(settled){return;} settled=true; onErr(why); }
+  function err(why,j){ if(settled){return;} settled=true; onErr(why,j); }
   
   function send(b,retried){
     fetchWithin(p,{method:"POST",headers:{"Content-Type":"application/json"},
@@ -4501,7 +4826,7 @@ function notePost(body,onOk,onErr,path,onWait){
           return; }
         if(x.j&&x.j.pending&&cid){ if(onWait){onWait();} sentWait(cid,ok,err); return; }
         if(x.j&&x.j.ok){ok(x.j);}
-        else{err((x.j&&x.j.error)||("the server refused it ("+x.s+")"));}})
+        else{err((x.j&&x.j.error)||("the server refused it ("+x.s+")"),x.j);}})
       .catch(function(e){
         if(settled){ if(window.console){console.error(e);} return; }
         /* The answer was lost, which says nothing about the save: ask what became of it. */
@@ -4570,8 +4895,8 @@ function obShow(r,state,text,title){
     sec.insertBefore(n,last?last.nextSibling:sec.firstChild);
     sec.classList.remove("empty");
   } else { n.setAttribute("data-ob",r.cid); }
-  var b=n.querySelector(".note-b");
-  if(b&&b.textContent!==r.text){ b.textContent=r.text; b.setAttribute("data-raw",r.text); }
+  var b=n.querySelector(".note-b"), shown=boxFull(r);
+  if(b&&b.textContent!==shown){ b.textContent=shown; b.setAttribute("data-raw",shown); }
   nsTag(n,state,text,title);
   obDedupe();
 }
@@ -4591,6 +4916,7 @@ function obSave(box,sec,path,txt){
          id:sec.getAttribute("data-notes-id")||"",forId:sec.getAttribute("data-notes-for")||"",
          nid:path==="/note"?(box.getAttribute("data-nid")||""):"",text:txt,
          initial:box._initial||"",t:Date.now()};
+  if(box._box&&path==="/instruct"){ r.box=box._box; }  
   obPut(r); draftDel(box);
   if(box.parentNode){ box.parentNode.removeChild(box); }
   obShow(r); obSend(r);
@@ -4603,13 +4929,16 @@ function obSend(r){
     if(r.id){ body.id=r.id; }
     if(r.act==="add"){ body.text=r.text; body.repeat=r.repeat; }
     if(r.act==="priority"){ body.choice=r.choice; }
-    if(r.act==="status"){ body.choice=r.choice; body.reason=r.reason||""; }
-    if(r.act==="unstatus"){ body.undo=r.undo; } }
+    if(r.act==="status"){ body.choice=r.choice; body.reason=r.reason||"";
+      if(r.close){ body.close=r.close; } }
+    if(r.act==="unstatus"){ body.undo=r.undo; }
+    if(r.act==="tick"){ body.box=r.box; } }
   else { body.text=r.text;
+    if(r.box){ body.box=r.box; }
     if(r.path!=="/instruct-doc"){ body.id=r.id; }
     if(r.path==="/note"){ body.nid=r.nid||""; } }
   notePost(body,function(j){ delete OBBUSY[r.cid]; obDel(r.cid); obDone(r,j); },
-    function(why){ delete OBBUSY[r.cid];
+    function(why,j){ delete OBBUSY[r.cid];
       /* Not refused, only not delivered: it stays in the outbox and goes again. */
       if(/could not reach|never reached the writer/.test(why||"")){
         r.tries=(r.tries||0)+1; obPut(r);
@@ -4618,7 +4947,7 @@ function obSend(r){
         setTimeout(function(){ if(OBM[r.cid]){ obSend(r); } },
                    Math.min(30000,2000*Math.pow(2,Math.min(r.tries,4))));
         return; }
-      obDel(r.cid); obRefused(r,why); subPaintAll(); },r.path);
+      obDel(r.cid); obRefused(r,why,j); subPaintAll(); },r.path);
 }
 
 function obStale(){
@@ -4641,6 +4970,11 @@ function obDone(r,j){
     obStale();
     entryPatch(r.doc,r.id,function(ok){ if(!ok){ todayRefresh(); return; } todayBadge();
       nsPaint(); });
+    return; }
+  if(r.path==="/today"&&r.act==="tick"){
+    
+    obStale();
+    entryPatch(r.doc,r.id,function(ok){ if(!ok){ todayRefresh(); return; } subPaintAll(); nsPaint(); });
     return; }
   if(r.path==="/today"){
     obStale();
@@ -4669,7 +5003,7 @@ function obDone(r,j){
     else { noteLandingWarnings(r.forId,(j&&j.nid)||"",j,"Saved"); }
     obShowAll(); nsPaint(); });
 }
-function obRefused(r,why){
+function obRefused(r,why,j){
   if(r.path==="/today"&&r.tgt){ todayRefresh(); window.alert("Not changed: "+why); return; }
   if(r.path==="/today"){
     var f=pane.querySelector("form.today-add");
@@ -4677,7 +5011,9 @@ function obRefused(r,why){
       var fs=f.querySelector(".today-say"); if(fs){ fs.textContent="NOT ADDED \u2014 "+why; }
       return; }
     var e=r.id&&pane.querySelector(obEntrySel(r.doc,r.id));
-    if(e){ nsTag(e,"failing","not changed: "+nsClip(why,90),"Not changed: "+why); }
+    if(e){ nsTag(e,"failing","not changed: "+nsClip(why,90),"Not changed: "+why);
+      
+      if(r.act==="status"&&!r.close&&j&&j.can_override){ mkOverride(e,r,why,j); } }
     else { window.alert("Not changed: "+why); }
     return; }
   if(r.path==="/instruct-doc"){
@@ -4702,15 +5038,19 @@ function obRefused(r,why){
   if(!sec||!sec.getAttribute("data-wired")){
     var k=draftKey(kind,r.forId,r.nid);
     try{ window.localStorage.setItem(k,JSON.stringify({kind:kind,forId:r.forId,doc:r.doc,
-      id:r.id,nid:r.nid||"",text:r.text,initial:r.initial||"",t:Date.now(),pending:false})); }
+      id:r.id,nid:r.nid||"",text:boxFull(r),initial:r.initial||"",t:Date.now(),pending:false})); }
     catch(e){}
     orphans[k]=msg; barReset(); return; }
   var ph=sec.querySelector('.note[data-ob="'+CSS.escape(r.cid)+'"]');
   if(ph&&!r.nid){ ph.parentNode.removeChild(ph); }
   function reopen(){
     var s=secFor(pane,r.forId); if(!s){ return; }
-    var box=kind==="instruct"?instructEditor(s,true):noteEditor(s,r.nid,r.initial,true);
-    var ta=box.querySelector("textarea"); ta.value=r.text; box._initial=r.initial||"";
+    var box, bmk=null, bent=s.closest(".entry");
+    if(r.box&&bent){ [].slice.call(bent.querySelectorAll(".subap[data-sub],.subdo[data-sub]")).some(function(x){
+      if(x.getAttribute("data-sub")===r.box&&!x.closest(".notes")){ bmk=x; return true; } return false; }); }
+    
+    box=bmk?boxEditor(bmk,true):kind==="instruct"?instructEditor(s,true):noteEditor(s,r.nid,r.initial,true);
+    var ta=box.querySelector("textarea"); ta.value=(r.box&&!bmk)?boxFull(r):r.text; box._initial=r.initial||"";
     /* The same id: if the write did happen after all, Save again is answered as a repeat
        instead of writing it twice. */
     box._cid=r.cid; box._cidText=r.text;
@@ -4834,7 +5174,7 @@ function sentWait(cid,ok,err,why){
       .then(function(s){
         var c=(s&&s.cids&&s.cids[cid])||{state:"unknown"};
         if(c.state==="done"||c.state==="saved"){ var j=c.reply||{};
-          if(j.ok){ ok(j); } else { err(j.error||"the writer refused it"); } return; }
+          if(j.ok){ ok(j); } else { err(j.error||"the writer refused it",j); } return; }
         if(c.state==="sending"){ miss=0; setTimeout(step,1000); return; }
         /* No writer has seen this id. Asked a few times: a request can still be on its way
            in when the first answer is read. */
@@ -4998,16 +5338,35 @@ function revRetry(slug){
     var e=pane.querySelector(obEntrySel(slug,id));
     return !!e&&!e.querySelector(".note-edit textarea"); });
 }
-function revCheck(revs){
+
+var REVMISS={}, REVMT=null, REVMN=0;
+function revBase(slug,d){
+  var r=d&&d.revs;
+  if(!r||!r.ids){ return; }
+  var h={}; Object.keys(r.ids).forEach(function(k){ h[k]=r.ids[k]; });
+  REVH[slug]=h; REVN[slug]=r.ids; REVS[slug]=r.rev; delete REVPEND[slug];
+  REVMISS[slug]=(r.miss||[]).length; REVMN=0;
+  if(!REVMT){ REVMT=setInterval(revMissTick,REV_MISS_MS); }
+}
+var REV_MISS_MS=window.__REV_MISS_MS||15000;
+function revMissTick(){
+  var s=view;
+  if(!s||!REVMISS[s]||document.hidden||REVBUSY||REVRUN||!REVS[s]){ return; }
+  REVMN++;
+  if(REVMN>40&&REVMN%4){ return; }          /* ten minutes in: once a minute instead */
+  var o={}; o[s]=REVS[s]; revCheck(o,true);
+}
+function revCheck(revs,force){
   var slug=view;
   if(!revs||!slug||!revs[slug]||REVBUSY||REVRUN){ return; }
   var same=REVS[slug]===revs[slug];
-  if(same&&!revRetry(slug)){ return; }
+  if(same&&!force&&!revRetry(slug)){ return; }
   REVBUSY=true;
   fetchWithin("/revs/"+encodeURIComponent(slug),{cache:"no-store"},FETCH_LOAD_MS)
   .then(function(j){
     REVBUSY=false;
     if(!j||!j.ok||view!==slug){ return; }
+    REVMISS[slug]=(j.miss||[]).length;
     var old=REVH[slug], moved=REVS[slug]!==j.rev; REVS[slug]=j.rev;
     if(!old){ REVH[slug]=j.ids; REVN[slug]=j.ids; return; }
     var next={}, changed=[], owed=[], added=[], p=REVPEND[slug];
@@ -5198,7 +5557,7 @@ var DIK="claude-orchdoc-reader-docins|";
 function docInsWire(){
   var old=document.getElementById("docins"); if(old){old.remove();}
   pane.style.removeProperty("--docins-h");
-  if(!NOTE_TOKEN||!view||view===PLATE||view===SCRIPTS||view===TODAY||view==="rule"){return;}
+  if(!NOTE_TOKEN||!view||view===PLATE||view===PLATEPRIO||view===SCRIPTS||view===TODAY||view==="rule"){return;}
   var d=view, w=document.createElement("div"); w.id="docins"; w.className="docins";
   w.innerHTML='<div class="docins-row"><textarea rows="1" '+
     'placeholder="Instruction for '+d+' - not about any one item"></textarea>'+
@@ -5508,7 +5867,56 @@ document.addEventListener("submit",function(ev){
   var d=e.getAttribute("data-doc"), id=e.getAttribute("data-id"), ch=f.getAttribute("data-choice");
   var r={cid:newCid(),path:"/today",doc:d,id:id,act:"status",choice:ch,
          reason:f.reason.value.trim(),t:Date.now()};
-  mkClose(e); obPut(r); obShow(r); obSend(r);
+  mkClose(e); mkOvClose(e); obPut(r); obShow(r); obSend(r);
+});
+
+var MKOV={};
+function mkOvClose(e){ var f=e&&e.querySelector(".mk-override"); if(f){ f.parentNode.removeChild(f); } }
+function mkOverride(e,r,why,j){
+  mkOvClose(e);
+  var k=r.doc+"|"+r.id; MKOV[k]={choice:r.choice,reason:r.reason||""};
+  var boxes=(j.open_boxes||[]), n=boxes.length;
+  var d=document.createElement("div"); d.className="mk-override";
+  d.setAttribute("role","alertdialog"); d.setAttribute("data-doc",r.doc); d.setAttribute("data-id",r.id);
+  var p=document.createElement("p"); p.className="mk-why"; p.textContent="Not changed: "+why; d.appendChild(p);
+  if(j.can_finish){
+    var r1=document.createElement("div"); r1.className="mk-row";
+    var fb=document.createElement("button"); fb.type="button"; fb.className="nbtn primary";
+    fb.setAttribute("data-mk-close","finish"); fb.textContent="Close all as finished";
+    fb.title="Tick every open box, each marked as ticked by you at close with the time, and mark "+
+      r.id+" Done.";
+    r1.appendChild(fb); d.appendChild(r1); }
+  var lb=document.createElement("label"); lb.className="mk-row";
+  var cb=document.createElement("input"); cb.type="checkbox"; cb.className="mk-anyway";
+  lb.appendChild(cb); lb.appendChild(document.createTextNode(" Close anyway, with "+
+    (n===1?"this box":"these "+n+" boxes")+" still open:")); d.appendChild(lb);
+  var ul=document.createElement("ul"); ul.className="mk-open";
+  boxes.forEach(function(t){ var li=document.createElement("li"); li.textContent=t; ul.appendChild(li); });
+  d.appendChild(ul);
+  var r2=document.createElement("div"); r2.className="mk-row";
+  var ob=document.createElement("button"); ob.type="button"; ob.className="nbtn";
+  ob.setAttribute("data-mk-close","override"); ob.disabled=true; ob.textContent="Override & close";
+  ob.title="Mark "+r.id+" "+mkWord(r.choice)+" with the boxes left open; a human override line names them.";
+  var cn=document.createElement("button"); cn.type="button"; cn.className="nbtn";
+  cn.setAttribute("data-mk-ovcancel","1"); cn.textContent="Cancel";
+  r2.appendChild(ob); r2.appendChild(cn); d.appendChild(r2);
+  cb.addEventListener("change",function(){ ob.disabled=!cb.checked; });
+  var m=e.querySelector(":scope > .meta");
+  if(m&&m.nextSibling){ e.insertBefore(d,m.nextSibling); } else { e.appendChild(d); }
+}
+document.addEventListener("click",function(ev){
+  var x=ev.target.closest&&ev.target.closest("[data-mk-ovcancel]");
+  if(x){ mkOvClose(x.closest("article.entry")); return; }
+  var b=ev.target.closest&&ev.target.closest(".mk-override [data-mk-close]");
+  if(!b||b.disabled){return;}
+  var box=b.closest(".mk-override"), e=box.closest("article.entry"); if(!e){return;}
+  var d=box.getAttribute("data-doc"), id=box.getAttribute("data-id"), how=b.getAttribute("data-mk-close");
+  if(how==="override"&&!(box.querySelector(".mk-anyway")||{}).checked){return;}
+  var mk=MKOV[d+"|"+id]; if(!mk){return;}
+  if(obAll().some(function(y){ return y.path==="/today"&&y.doc===d&&y.id===id; })){return;}
+  var r={cid:newCid(),path:"/today",doc:d,id:id,act:"status",choice:mk.choice,reason:mk.reason,
+         close:how,t:Date.now()};
+  mkOvClose(e); delete MKOV[d+"|"+id]; obPut(r); obShow(r); obSend(r);
 });
 document.addEventListener("keydown",function(ev){
   if(ev.key!=="Escape"){return;}
@@ -5765,6 +6173,7 @@ function load(doc,then,restore){
     b.setAttribute("aria-current",b.getAttribute("data-doc")===doc?"true":"false");});
   function paint(d){
     railE.innerHTML=d.nav; pane.innerHTML=d.body; cur=null;
+    revBase(doc,d);
     bodyCache={}; starPaint(railE); lzWire(); apply(); spy(); noteWire(pane); draftRestore(pane); docInsWire();
     obShowAll(); nsPaint();
     
@@ -5791,9 +6200,10 @@ function load(doc,then,restore){
       railE.innerHTML='<div class="count">failed: '+e+'</div>'; } });
 }
 
-var PLATE="__plate__", SCRIPTS="__scripts__", TODAY="__today__";
+var PLATE="__plate__", SCRIPTS="__scripts__", TODAY="__today__", PLATEPRIO="__plateprio__";
 function docOf(seg){
   if(!seg||seg==="plate"||seg===PLATE){return PLATE;}
+  if(seg==="plate-priority"||seg===PLATEPRIO){return PLATEPRIO;}
   /* Scripts get a readable hash for the same reason the plate does: `#scripts/<id>`. */
   if(seg==="scripts"||seg===SCRIPTS){return SCRIPTS;}
   if(seg==="today"||seg===TODAY){return TODAY;}
@@ -5848,6 +6258,7 @@ document.addEventListener("click",function(ev){
     /* Scripts get `#scripts` for the same reason the plate gets `#plate`. */
     if(s===SCRIPTS){ location.hash="scripts"; load(s); setCol("list"); return; }
     /* The plate gets `#plate`, never "" - see the note above `route()`. */
+    if(s===PLATEPRIO){ location.hash="plate-priority"; load(s); setCol("list"); return; }
     location.hash=s===PLATE?"plate":s===TODAY?"today":s;
     load(s); setCol("list"); return; }
   var g=ev.target.closest&&ev.target.closest("[data-goto]");
@@ -5877,12 +6288,35 @@ document.addEventListener("click",function(ev){
       /* Held for a moment so a double click does not send it twice. */
       apa.disabled=true; setTimeout(function(){ apa.disabled=false; },1500); }
     return; }
+  var bxi=ev.target.closest&&ev.target.closest("[data-box-instruct]");
+  if(bxi){ var bm=bxi.closest(".subap,.subdo"); if(bm){ boxEditor(bm); } return; }
+  var bxs=ev.target.closest&&ev.target.closest("[data-boxins-send]");
+  if(bxs){
+    var bb=bxs.closest(".box-ins"), bent=bb&&bb.closest(".entry"),
+        bsec=bent&&bent.querySelector(".notes[data-wired]"), btx=bb&&bb.querySelector("textarea");
+    if(!bb||!bsec||!btx){ return; }
+    if(!btx.value.trim()){ noteSay(bb,"note-err","Nothing to send — the instruction is empty."); return; }
+    if(bb._mark){ bb._mark._boxEd=null; }
+    obSave(bb,bsec,"/instruct",btx.value);
+    return; }
+  var bxc=ev.target.closest&&ev.target.closest("[data-boxins-cancel]");
+  if(bxc){ var cb=bxc.closest(".box-ins"), cta=cb&&cb.querySelector("textarea");
+    if(cb&&cta&&cta.value.trim()&&!window.confirm("Discard what you typed in this box? It has not been sent.")){ return; }
+    if(cb){ draftDel(cb); if(cb._mark){ cb._mark._boxEd=null; } if(cb.parentNode){ cb.parentNode.removeChild(cb); } }
+    return; }
   var aps=ev.target.closest&&ev.target.closest("[data-approve-sub]");
   if(aps){
     var sent=aps.closest(".entry"), ssec=sent&&sent.querySelector(".notes[data-wired]");
-    var sm=aps.closest(".subap");
+    var sm=aps.closest(".subap,.subdo");
+    if(sent&&sm&&!aps.disabled&&subIsTodo(sent)){
+      
+      var tr2={cid:newCid(),path:"/today",doc:sent.getAttribute("data-doc")||"",
+               id:sent.getAttribute("data-id")||"",act:"tick",box:sm.getAttribute("data-sub")||"",
+               t:Date.now()};
+      obPut(tr2); aps.disabled=true; aps.textContent="Saving..."; obShow(tr2); obSend(tr2);
+      return; }
     if(ssec&&sm&&!aps.disabled){
-      approveSend(ssec,sm.getAttribute("data-send")||("APPROVED: "+sm.getAttribute("data-sub"))); }
+      approveSend(ssec,sm.getAttribute("data-send")||(subPrefix(sent)+sm.getAttribute("data-sub"))); }
     return; }
   var idn=ev.target.closest&&ev.target.closest("[data-instruct-done]");
   if(idn){ var rb=idn.closest(".note-edit");
@@ -6054,6 +6488,7 @@ obAll().forEach(function(r){ obSend(r); });
 })();
 """
 JS = JS.replace("__SUB_APPROVE_SHARED__", SUB_APPROVE_SHARED_JS)
+JS = JS.replace("__TOKEN_REFRESH_SHARED__", TOKEN_JS.TOKEN_REFRESH_JS)
 
 
 LANDING_CSS = r"""
@@ -8276,18 +8711,52 @@ class Reader:
         path = self.doc_path(slug)
         if path is None:
             return None
+        rev = self.doc_rev(path)
+        if rev is None:
+            return None
+        return rev, self.hashes_of_model(slug, rev, None, path)[0]
+
+    def entry_revs(self, slug):
+        """`entry_hashes` plus the ids whose picture or audio file is missing now: (rev, ids, miss)
+        or None."""
+        path = self.doc_path(slug)
+        rev = self.doc_rev(path) if path is not None else None
+        if rev is None:
+            return None
+        ids, miss = self.hashes_of_model(slug, rev, None, path)
+        return rev, ids, miss
+
+    @staticmethod
+    def doc_rev(path):
+        """The doc file's time and size as `/landing` and `/revs` name them, or None."""
         try:
-            st = path.stat()
-            rev = "%x-%x" % (st.st_mtime_ns, st.st_size)
+            st = Path(path).stat()
+            return "%x-%x" % (st.st_mtime_ns, st.st_size)
         except OSError:
             return None
+
+    def hashes_of_model(self, slug, rev, model, path=None):
+        """({entry id: hash}, [ids with a picture or audio file missing now]) for the doc at `rev`."""
         hit = self._revs_cache.get(slug)
-        if hit is not None and hit[0] == rev:
-            return rev, dict(hit[1])
-        model = build_doc_model_cached(slug, path)
-        ids = dict((i["id"], entry_hash(i)) for i in model.get("entries") or ())
-        self._revs_cache[slug] = (rev, ids)
-        return rev, dict(ids)
+        if hit is None or hit[0] != rev:
+            if model is None:
+                model = build_doc_model_cached(slug, path)
+            bases, refs = {}, {}
+            for i in model.get("entries") or ():
+                bases[i["id"]] = entry_hash_base(i)
+                r = entry_media_refs(i)
+                if r:
+                    refs[i["id"]] = r
+            hit = (rev, bases, refs)
+            self._revs_cache[slug] = hit
+        bases, refs = hit[1], hit[2]
+        ids, miss = {}, []
+        for eid, b in bases.items():
+            h = entry_hash_with_media(b, refs.get(eid))
+            ids[eid] = h
+            if h != b:
+                miss.append(eid)
+        return ids, miss
 
     def sent_status(self, cids):
         """{client id: {"state": "sending" | "done" | "saved" | "unknown", "reply"}}.
@@ -8398,6 +8867,7 @@ class Reader:
         env = dict(os.environ, ORCHDOC_WORKSPACE=str(self.workspace),
                    ORCHDOC_REF=os.environ.get("ORCHDOC_REF") or orchdoc.CANONICAL_REF)
         env[orchdoc.READER_WRITE_ENV] = "1"
+        env["ORCHDOC_READER_PORT"] = str(self.port or "")
         env = orchdoc.owner_writer_env(env)
         for attempt in range(WRITER_LOCK_RETRIES + 1):
             try:
@@ -8608,7 +9078,12 @@ def make_handler(reader):
                     self._send(page)
                     return
                 if path.startswith("/batch/"):
-                    import batch_approval
+                    try:
+                        import batch_approval
+                    except ImportError:
+                        self._send("not found: this copy has no bulk-approval page",
+                                   "text/plain; charset=utf-8", 404)
+                        return
                     body, code = batch_approval.page_for(urllib.parse.unquote(path[7:]))
                     self._send(body, "text/html; charset=utf-8", code)
                     return
@@ -8749,11 +9224,11 @@ def make_handler(reader):
                     self._send_audio(*got)
                     return
                 if path.startswith("/revs/"):
-                    got = reader.entry_hashes(urllib.parse.unquote(path[len("/revs/"):]))
+                    got = reader.entry_revs(urllib.parse.unquote(path[len("/revs/"):]))
                     if got is None:
                         self._json({"ok": False, "error": "no such document"}, 404)
                         return
-                    self._json({"ok": True, "rev": got[0], "ids": got[1]})
+                    self._json({"ok": True, "rev": got[0], "ids": got[1], "miss": got[2]})
                     return
                 if path.startswith("/entry/"):
                     parts = urllib.parse.unquote(path[len("/entry/"):]).split("/")
@@ -8812,12 +9287,19 @@ def make_handler(reader):
                     if kept is not None:
                         self._send(kept, "application/json; charset=utf-8", 200)
                         return
+                    _pre = reader.doc_path(slug) if slug not in (
+                        "__plate__", "plate", "__plateprio__", "plate-priority", TODAY_VIEW,
+                        "today", "emails", "rule") else None
+                    _pre_rev = reader.doc_rev(_pre) if _pre is not None else None
                     idx = reader.index()
                     with _timed("render"):
                         xref = XrefTargets(idx)
                         code, obj, raw = 200, None, None
                         if slug in ("__plate__", "plate"):
                             nav, body = render_plate_view(idx, xref)
+                            obj = {"nav": nav, "body": render_today_strip(idx) + body}
+                        elif slug in ("__plateprio__", "plate-priority"):
+                            nav, body = render_plate_view(idx, xref, by_priority=True)
                             obj = {"nav": nav, "body": render_today_strip(idx) + body}
                         elif slug in (TODAY_VIEW, "today"):
                             nav, body = render_today_view(idx, xref)
@@ -8840,9 +9322,15 @@ def make_handler(reader):
                             if d is not None:
                                 def _doc_text():
                                     nav, body = render_doc_view(d, xref, lazy=True)
-                                    return 200, json.dumps(
-                                        {"nav": nav, "body": render_today_strip(idx) + body},
-                                        ensure_ascii=False)
+                                    obj2 = {"nav": nav, "body": render_today_strip(idx) + body}
+                                    if _pre_rev is not None:
+                                        try:
+                                            _ids, _miss = reader.hashes_of_model(slug, _pre_rev, d)
+                                            obj2["revs"] = {"rev": _pre_rev, "ids": _ids,
+                                                            "miss": _miss}
+                                        except Exception:
+                                            pass
+                                    return 200, json.dumps(obj2, ensure_ascii=False)
                                 code, raw = reader.doc_view_json(slug, _doc_text)
                             else:
                                 code, obj = 404, {"nav": "", "body": "not found"}
@@ -8899,6 +9387,26 @@ def make_handler(reader):
                 if not any(i["id"] == eid and not i["archived"] for i in model["entries"]):
                     return no("that is not a live entry on this page - reload it")
                 args = ["--priority", eid, "--choice", _prio_w.choice_norm(choice)]
+            elif act == "tick":
+                import reader_status as _rs
+                eid, box = payload.get("id"), payload.get("box")
+                if not isinstance(box, str) or not box.strip() or len(box) > NOTE_MAX_CHARS:
+                    return no("the box's text is 1 to %d characters" % NOTE_MAX_CHARS)
+                if not (isinstance(eid, str) and _rs.is_todo(eid)):
+                    return no("only a to-do (T) entry has boxes to mark Done")
+                if not any(i["id"] == eid and not i["archived"] for i in model["entries"]):
+                    model = reader.doc_model(slug, fresh=True) or model
+                if not any(i["id"] == eid and not i["archived"] for i in model["entries"]):
+                    return no("that is not a live entry on this page - reload it")
+                path = reader.doc_path(slug)
+                wargs = ["tick-box", eid, "--doc", str(path), "--box", box, "--json"]
+                if not _rs.is_own_doc(path):
+                    wargs.append("--not-mine")
+                self._send(json.dumps(reader._run_writer(
+                    [sys.executable, str(Path(orchdoc.__file__).resolve())] + wargs, cid,
+                    WRITER_BG_WAIT if (cid and payload.get("bg")) else None)),
+                    "application/json; charset=utf-8", 200)
+                return
             elif act in ("status", "unstatus"):
                 import reader_status as _rs
                 eid = payload.get("id")
@@ -8917,6 +9425,13 @@ def make_handler(reader):
                     if not any(i["id"] == eid and _rs.offer(i) for i in model["entries"]):
                         return no("that entry is not open on this page - reload it")
                     wargs = _rs.writer_args(path, eid, choice, reason)
+                    close = payload.get("close")
+                    if close not in (None, "", "finish", "override"):
+                        return no("close is finish or override")
+                    if close == "finish" and choice != "done":
+                        return no("only Done can tick every box as finished")
+                    if close:
+                        wargs += ["--close-boxes", close]
                 else:
                     undo = payload.get("undo")
                     if not isinstance(undo, dict) or len(json.dumps(undo)) > 20000:
@@ -9050,6 +9565,13 @@ def make_handler(reader):
             eid = payload.get("id")
             nid = payload.get("nid") or ""
             text = payload.get("text") or ""
+            _box = payload.get("box")
+            if _box is not None and (path != "/instruct" or not isinstance(_box, str)
+                                     or box_instruct.clean_box(_box) is None):
+                self._send(json.dumps({"ok": False, "error": "box is only for /instruct and "
+                                                              "must be the box's text"}),
+                           "application/json; charset=utf-8", 400)
+                return
             delete = bool(payload.get("del"))
             if not isinstance(slug, str) or not isinstance(eid, str) \
                     or not isinstance(nid, str) or not isinstance(text, str):
@@ -9068,6 +9590,8 @@ def make_handler(reader):
                               "a note"}),
                     "application/json; charset=utf-8", 400)
                 return
+            if _box is not None and text.strip():
+                text = box_instruct.compose(_box, text)
             if not delete and (not text.strip() or len(text) > NOTE_MAX_CHARS):
                 self._send(json.dumps({"ok": False,
                                        "error": "a note must have text, and at most %d "
@@ -9108,6 +9632,15 @@ def make_handler(reader):
                                        "error": "that note is not on this entry - reload it"}),
                            "application/json; charset=utf-8", 400)
                 return
+            if _box is not None and not box_instruct.entry_has_box(entry.get("md") or "", _box):
+                model = reader.doc_model(slug, fresh=True) or model
+                entry = _find(model)[0] or entry
+                if not box_instruct.entry_has_box(entry.get("md") or "", _box):
+                    self._send(json.dumps({"ok": False,
+                                           "error": "that box is not on this entry now - "
+                                                    "reload the page"}),
+                               "application/json; charset=utf-8", 200)
+                    return
 
             if path == "/note":
                 result = reader.write_note(slug, eid, nid, text, delete, cid=cid, wait=wait)
@@ -9459,20 +9992,28 @@ def _flight_now():
         return _FLIGHT[0]
 
 
-def _bind(a, wait=None):
+def _bind(a, wait=None, say=None):
     """Bind the port. A process started by a restart (READER_BIND_WAIT seconds) retries until the
-    process it replaces has closed its socket; any other start tries once. `wait=0` (an old
-    process taking its port back) always tries once."""
+    process it replaces has closed its socket; any other start tries once."""
     if wait is None:
         try:
             wait = float(os.environ.get("READER_BIND_WAIT") or 0)
         except ValueError:
             wait = 0.0
-    end = time.monotonic() + wait
+    t0 = time.monotonic()
+    end = t0 + wait
+    told = False
     while True:
         try:
-            return _Server((HOST, a.port), _StartingHandler)
-        except OSError:
+            srv = _Server((HOST, a.port), _StartingHandler)
+            if say is not None:
+                say("restart: the new process bound port %d after %.1f s" % (a.port, time.monotonic() - t0))
+            return srv
+        except OSError as e:
+            if say is not None and not told:
+                told = True
+                say("restart: the new process could not bind port %d yet (%s); retrying for up "
+                    "to %d s" % (a.port, str(e)[:160], wait))
             if time.monotonic() >= end:
                 raise
             time.sleep(0.2)
@@ -9481,6 +10022,35 @@ def _bind(a, wait=None):
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
+
+    def __init__(self, *args, **kw):
+        self._conns = set()
+        self._conns_mx = threading.Lock()
+        ThreadingHTTPServer.__init__(self, *args, **kw)
+
+    def process_request(self, request, client_address):
+        with self._conns_mx:
+            self._conns.add(request)
+        ThreadingHTTPServer.process_request(self, request, client_address)
+
+    def shutdown_request(self, request):
+        with self._conns_mx:
+            self._conns.discard(request)
+        ThreadingHTTPServer.shutdown_request(self, request)
+
+    def drop_connections(self):
+        """End every open connection (a restart's old process, after it has stopped accepting and
+        is idle). A handler reading an idle one gets end-of-file and ends; a browser opens a new
+        connection, which the new process answers. Returns how many it ended."""
+        import socket as _socket
+        with self._conns_mx:
+            conns = list(self._conns)
+        for c in conns:
+            try:
+                c.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return len(conns)
 
 
 class _StartingHandler(BaseHTTPRequestHandler):
@@ -9552,6 +10122,152 @@ def opt_out_of_ecoqos(kernel32=None, throttle=False):
         return False
 
 
+def raise_to_normal_priority(kernel32=None, posix_setpriority=None):
+    """On Windows (or with a `kernel32` a test passes): SetPriorityClass(GetCurrentProcess(), 0x20
+    normal), True when it returned non-zero. Elsewhere: setpriority(PRIO_PROCESS, 0, 0),
+    True when it did not raise; a PermissionError (a process may not lower its nice value)
+    gives False. Never raises."""
+    if kernel32 is not None or os.name == "nt":
+        try:
+            import ctypes
+            k = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+            try:
+                from ctypes import wintypes
+            except (ImportError, ValueError):
+                wintypes = None
+            if wintypes is not None:
+                k.GetCurrentProcess.restype = wintypes.HANDLE
+            h = k.GetCurrentProcess()
+            if wintypes is not None:
+                h = wintypes.HANDLE(h)
+            # 0x00000020 = NORMAL_PRIORITY_CLASS
+            return bool(k.SetPriorityClass(h, 0x00000020))
+        except Exception:
+            return False
+    try:
+        setp = posix_setpriority or os.setpriority
+        setp(os.PRIO_PROCESS, 0, 0)
+        return True
+    except Exception:
+        return False
+
+
+STARTUP_AUDIT_DONE = threading.Event()
+
+
+class StartupTimer:
+    """`steps` keeps (name, seconds) for the tests.
+    """
+
+    def __init__(self, err=None):
+        self.err = err if err is not None else sys.stderr
+        self.steps = []
+        self._log = None
+        self.t0 = time.monotonic()
+
+    def _emit(self, line):
+        if self._log is not None:
+            try:
+                self._log(line)
+            except Exception:
+                pass
+            return
+        try:
+            self.err.write(line + "\n")
+            self.err.flush()
+        except Exception:
+            pass
+
+    def record(self, name, secs):
+        self.steps.append((name, secs))
+        self._emit("startup: %-22s %7.2f s" % (name, secs))
+
+    def step(self, name):
+        timer = self
+
+        class _Step:
+            def __enter__(self):
+                self.t = time.monotonic()
+                return self
+
+            def __exit__(self, *exc):
+                timer.record(name, time.monotonic() - self.t)
+                return False
+        return _Step()
+
+    def attach_log(self, log):
+        """Copy the lines already written into `log`, then send each later one there too."""
+        self._log = log
+        for name, secs in self.steps:
+            try:
+                log("startup: %-22s %7.2f s" % (name, secs))
+            except Exception:
+                pass
+
+
+def startup_audit(idx, ws, timer, out=print, between=None):
+    """The reference and archive audit `_main` prints: (counts, unresolved, cov).
+    """
+    with timer.step("audit_xrefs"):
+        counts, unresolved = audit_xrefs(idx, between=between)
+    out("")
+    out("cross-doc references in entry bodies: %d found, %d linked live, %d linked "
+        "ARCHIVED, %d unresolved, %d in a doc the parser cannot read"
+        % (sum(counts.values()), counts["ok"], counts["archived"], counts["dead"],
+           counts["blind"]))
+    if not counts["archived"]:
+        out("[WARN] NOT ONE reference resolved as archived. Either the corpus genuinely "
+            "has none, or the archived branch is dead and correct citations are being "
+            "marked broken. Check before trusting the unresolved list below.")
+
+    with timer.step("archived_coverage"):
+        cov = archived_coverage(ws)
+    short = [r for r in cov if r["missing_lines"]]
+    out("archived entries: %d in the files, %d reachable by id"
+        % (sum(r["in_file"] for r in cov), sum(r["indexed"] for r in cov)))
+    if short:
+        out("[FAIL] %d archived entr%s unreachable - the parser cannot see %s:"
+            % (sum(len(r["missing_lines"]) for r in short),
+               "y is" if sum(len(r["missing_lines"]) for r in short) == 1 else "ies are",
+               "it" if sum(len(r["missing_lines"]) for r in short) == 1 else "them"))
+        for r in short:
+            out("       %-4s %d of %d  - heading line(s) %s"
+                % (r["slug"], len(r["missing_lines"]), r["in_file"],
+                   ", ".join(str(n) for n in r["missing_lines"])))
+        out("       Usually an unclosed ``` fence above them: everything after it reads "
+            "as code, so the headings stop being headings.")
+    return counts, unresolved, cov
+
+
+AUDIT_YIELD_MAX = 5.0       # seconds the background audit waits at one entry for requests to end
+
+
+def _yield_to_requests(max_wait=None):
+    """While the Reader is answering a request, wait (up to AUDIT_YIELD_MAX at a time), so the
+    background start-up audit does not halve the speed of the first pages after a restart by
+    sharing the interpreter with them. A steady stream of requests cannot stop the audit: after
+    the cap it does one entry and checks again."""
+    end = time.monotonic() + (AUDIT_YIELD_MAX if max_wait is None else max_wait)
+    while _flight_now() > 0 and time.monotonic() < end:
+        time.sleep(0.02)
+
+
+def _audit_in_background(idx, ws, timer, out, done=None):
+    """Run `startup_audit` on a daemon thread; `done` (an Event) is set when it ends."""
+    def run():
+        try:
+            startup_audit(idx, ws, timer, out=out, between=_yield_to_requests)
+            out("       (--once lists every unresolved one)")
+        except Exception as e:                      # say so; never take the server down
+            out("[FAIL] the start-up reference audit raised %s: %s" % (type(e).__name__, e))
+        finally:
+            if done is not None:
+                done.set()
+    t = threading.Thread(target=run, name="reader-startup-audit", daemon=True)
+    t.start()
+    return t
+
+
 def main(argv=None):
     held = {}
     try:
@@ -9592,6 +10308,8 @@ def _main(argv, held):
                     help="warm the Scripts view's provenance cache at startup even though "
                          "--workspace is not the default workspace")
     a = ap.parse_args(argv)
+    timer = StartupTimer()
+    timer.record("imports", timer.t0 - _IMPORT_T0)
     _boot = None
     if RESTART is not None and not a.once:
         try:
@@ -9613,16 +10331,26 @@ def _main(argv, held):
     ASSET_ROOT = ws.resolve()
     srv = None
     if not a.once:
+        opt_out_of_ecoqos()
+        raise_to_normal_priority()
+        rlog = ReaderLog(reader_log_path(ws), own_dir=True)
+        if os.environ.get("READER_RESTARTED_FROM"):
+            StampedLog(rlog)("restart: new process pid %d is starting; its imports took %.1f s"
+                             % (os.getpid(), timer.t0 - _IMPORT_T0))
         try:
-            srv = _bind(a)
+            srv = _bind(a, say=StampedLog(rlog) if os.environ.get("READER_RESTARTED_FROM") else None)
         except OSError as e:
+            if os.environ.get("READER_RESTARTED_FROM"):
+                StampedLog(rlog)("restart: the new process could not bind port %d and ends (%s)"
+                                 % (a.port, str(e)[:160]))
             print("[FAIL] cannot bind %s:%d - %s" % (HOST, a.port, e))
             print("       something is already serving that port. Stop it, or pass --port.")
             return 2
         _accept = threading.Thread(target=srv.serve_forever, name="reader-accept", daemon=True)
         _accept.start()
         held["srv"] = srv                # main() shuts it down however _main ends
-    idx = build_index(ws)
+    with timer.step("build_index"):
+        idx = build_index(ws)
     if not idx:
         print("[FAIL] no ORCHESTRATOR-DECISIONS-o*.md found in %s" % ws)
         return 2
@@ -9636,42 +10364,15 @@ def _main(argv, held):
     print("%-6s %8d %8d" % ("TOTAL", sum(d["parsed_count"] for d in idx),
                             sum(d["plate_count"] for d in idx)))
 
-    counts, unresolved = audit_xrefs(idx)
-    print("")
-    print("cross-doc references in entry bodies: %d found, %d linked live, %d linked "
-          "ARCHIVED, %d unresolved, %d in a doc the parser cannot read"
-          % (sum(counts.values()), counts["ok"], counts["archived"], counts["dead"],
-             counts["blind"]))
-    if not counts["archived"]:
-        print("[WARN] NOT ONE reference resolved as archived. Either the corpus genuinely "
-              "has none, or the archived branch is dead and correct citations are being "
-              "marked broken. Check before trusting the unresolved list below.")
-
-    cov = archived_coverage(ws)
-    short = [r for r in cov if r["missing_lines"]]
-    print("archived entries: %d in the files, %d reachable by id"
-          % (sum(r["in_file"] for r in cov), sum(r["indexed"] for r in cov)))
-    if short:
-        print("[FAIL] %d archived entr%s unreachable - the parser cannot see %s:"
-              % (sum(len(r["missing_lines"]) for r in short),
-                 "y is" if sum(len(r["missing_lines"]) for r in short) == 1 else "ies are",
-                 "it" if sum(len(r["missing_lines"]) for r in short) == 1 else "them"))
-        for r in short:
-            print("       %-4s %d of %d  - heading line(s) %s"
-                  % (r["slug"], len(r["missing_lines"]), r["in_file"],
-                     ", ".join(str(n) for n in r["missing_lines"])))
-        print("       Usually an unclosed ``` fence above them: everything after it reads "
-              "as code, so the headings stop being headings.")
     if a.once:
+        counts, unresolved, cov = startup_audit(idx, ws, timer)
         for row in unresolved:
             print("   %-4s %-5s -> %s:%-6s %s" % row)
         return 0
-    print("       (--once lists every unresolved one)")
-    opt_out_of_ecoqos()
 
     lander = None if (a.no_land or not HAS_SCRIPTS) else SCRIPTS.Lander(
         ws, worktree=a.land_worktree, branch=a.land_branch)
-    rlog = ReaderLog(reader_log_path(ws), own_dir=True)
+    timer.attach_log(StampedLog(rlog))
     if a.no_land:
         landing = None
     elif LANDING is None:
@@ -9684,13 +10385,21 @@ def _main(argv, held):
     if os.environ.get("READER_RESTARTED_FROM"):
         StampedLog(rlog)("restart: started onto new code, pid %d, replacing pid %s"
                          % (os.getpid(), os.environ.get("READER_RESTARTED_FROM")))
-    reader = Reader(ws, token=GATE.mint_token(), port=a.port, lander=lander, landing=landing,
-                    reqlog=rlog)
+    with timer.step("Reader()"):
+        reader = Reader(ws, token=GATE.mint_token(), port=a.port, lander=lander,
+                        landing=landing, reqlog=rlog)
     if lander is not None:
         lander.on_approve_landed = lambda job: reader.runner.start()
     if landing not in (None, INLINE_LANDING):
         landing.start()
     srv.RequestHandlerClass = make_handler(reader)
+    timer.record("TOTAL to serving", time.monotonic() - _IMPORT_T0)
+    _audit_log = StampedLog(rlog)
+
+    def _audit_out(line):
+        _audit_log("audit: " + line)
+    STARTUP_AUDIT_DONE.clear()
+    _audit_in_background(idx, ws, timer, _audit_out, done=STARTUP_AUDIT_DONE)
     url = "http://%s:%d/" % (HOST, a.port)
     print("")
     print("reader on %s   (ctrl-c to stop)" % url)
@@ -9724,7 +10433,8 @@ def _main(argv, held):
     print("       INSTRUCTION. `orchdoc_stop_check.py` - the Stop hook that already runs at")
     print("       every turn boundary - shows it to that orchestrator and blocks their round")
     print("       until they acknowledge it. Nothing is sent, and nothing has to be running.")
-    _sc = reader.scripts_count()
+    with timer.step("scripts_count"):
+        _sc = reader.scripts_count()
     if HAS_SCRIPTS:
         print("scripts: %s. An agent draft is never written; a save goes to %s's rewrite of it,"
               % ("ON (%d in %s)" % (_sc, reader.scripts.rel) if _sc is not None
@@ -9806,7 +10516,12 @@ def _main(argv, held):
                 from no_window import SERVER_FLAGS as _flags
             except ImportError:
                 _flags = 0x08000000 | 0x00000200 if os.name == "nt" else 0
-            env = dict(os.environ, READER_BIND_WAIT="90", READER_RESTARTED_FROM=str(os.getpid()))
+            try:
+                child_wait = float(os.environ.get("READER_RESTART_CHILD_WAIT") or 300)
+            except ValueError:
+                child_wait = 300.0
+            env = dict(os.environ, READER_BIND_WAIT=str(int(child_wait)),
+                       READER_RESTARTED_FROM=str(os.getpid()))
             kw = {"cwd": os.getcwd(), "env": env, "stdin": subprocess.DEVNULL,
                   "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
             if os.name == "nt":
@@ -9819,7 +10534,10 @@ def _main(argv, held):
             old = held["srv"]
             old.shutdown()
             old.server_close()
-            deadline = time.monotonic() + 90
+            say("restart: stopped accepting; ended %d open connection(s)" % old.drop_connections())
+            t_spawn = time.monotonic()
+            deadline = t_spawn + child_wait
+            noted = False
             while time.monotonic() < deadline:
                 if _answers():
                     say("restart: port %d answered again from the new process" % a.port)
@@ -9827,16 +10545,23 @@ def _main(argv, held):
                 if child.poll() is not None:
                     say("restart: the new process exited with %s before answering" % child.returncode)
                     break
+                if not noted and time.monotonic() - t_spawn > 90:
+                    noted = True
+                    say("restart: the new process has not answered after 90 s; still waiting for "
+                        "it (up to %d s)" % child_wait)
                 time.sleep(0.25)
             else:
-                say("restart: the new process has not answered after 90 s but is still running")
+                say("restart: the new process has not answered after %d s; stopping it and "
+                    "serving again from this process" % child_wait)
                 try:
-                    srv2 = _bind(a, wait=0)
-                except OSError:
-                    say("restart: the port is taken, so the new process has it; this one ends")
-                    return True
-                say("restart: the port was free, so this process serves it again")
-                child = None
+                    child.terminate()
+                    child.wait(15)
+                except Exception:
+                    try:
+                        child.kill()
+                        child.wait(15)
+                    except Exception:
+                        pass
             # The new process is gone: serve again from here, with the code already loaded.
             if child is not None:
                 for _ in range(20):
@@ -9871,7 +10596,9 @@ def _main(argv, held):
         _restarter = RESTART.Restarter(
             Path(__file__).resolve(), _boot, idle=_idle, drain=_drain,
             undrain=_DRAINING.clear, restart=_restart, log=_say, settle=_settle,
-            lock_held=lambda: RESTART.deliver_lock_held(ws))
+            lock_held=lambda: RESTART.deliver_lock_held(ws),
+            retry_first=float(os.environ.get("READER_RESTART_RETRY")
+                              or RESTART.RETRY_FIRST_SECONDS))
         RESTART.watch(_restarter, poll=_poll)
         print("restart: ON - this Reader restarts itself when one of its %d code files changes."
               % len(_boot))

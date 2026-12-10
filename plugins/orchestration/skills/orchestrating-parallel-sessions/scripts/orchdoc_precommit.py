@@ -138,6 +138,31 @@ def staged_orchdocs():
             if n.startswith("ORCHESTRATOR-DECISIONS-") and n.endswith(".md")]
 
 
+def _blob(spec):
+    """The object id `spec` names, or "" when it names nothing (a deleted or absent file)."""
+    rc, out, _ = git(["rev-parse", "-q", "--verify", spec])
+    return out if rc == 0 else ""
+
+
+def _from_merge_parent(docs):
+    """The subset of `docs` whose staged content equals MERGE_HEAD's or origin/main's."""
+    rc, _, _ = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+    if rc != 0:
+        return []
+    parents = ["MERGE_HEAD"]
+    if _blob("refs/remotes/origin/%s" % CANONICAL_BRANCH):
+        parents.append("refs/remotes/origin/%s" % CANONICAL_BRANCH)
+    same = []
+    for d in docs:
+        # "" on both sides means the doc is absent from the index and from that commit: main
+        # deleted it. Both commits exist here, so "" never stands for a ref that did not resolve.
+        staged = _blob(":0:%s" % d)
+        theirs = {_blob("%s:%s" % (p, d)) for p in parents}
+        if staged in theirs:
+            same.append(d)
+    return same
+
+
 def check():
     docs = staged_orchdocs()
     if not docs:
@@ -148,6 +173,10 @@ def check():
         return 0                      # cannot tell: fail OPEN, never block on ignorance
     if branch == CANONICAL_BRANCH:
         return 0
+    passed = _from_merge_parent(docs)
+    docs = [d for d in docs if d not in passed]
+    if not docs:
+        return 0                      # a merge that brings main's OrchDocs in unchanged
 
     slug = docs[0].replace("ORCHESTRATOR-DECISIONS-", "").replace(".md", "")
     print("[orchdoc] REFUSED: an OrchDoc may only be committed to '%s'."

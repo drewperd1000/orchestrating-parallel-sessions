@@ -115,6 +115,93 @@ If another program already uses port 8787, give the Reader another one now, so e
 print points at it: `python <scripts>/orchdoc_config.py set reader_port 8790`. Start the Reader in step 5
 with the same number (`--port 8790`).
 
+To have one orchestrator settle the asks that need sorting out (an unclear ask, or one made after a failed
+attempt) before they reach the person, name it: `python <scripts>/orchdoc_config.py set triage_group o91`.
+Such an ask then needs that orchestrator's written agreement before it lands. `set triage_group none`
+turns this off, so each ask goes straight to the person; that is also what the published copy does when the
+setting is left unset.
+
+## Step 3a - Ask how permission prompts are going
+
+Claude Code stops and asks the person before some actions. Those questions are called permission prompts. A
+session that runs while nobody is watching, such as a scheduled task or a session left working in another
+window, stops at a prompt nobody sees and waits there. This step lets the person choose how Claude Code
+handles prompts, so they do not have to search the settings for it after a task has stalled. Ask once, in
+plain words: "When Claude Code asks you to approve something, does that get in your way? For example, did
+a scheduled task or a session you left running stop to wait for an approval you did not see?"
+
+- **If they are unsure:** tell them Manual is the safest choice. Newer Claude Code starts terminal and VS Code
+  sessions in Auto unless a setting names a mode (v2.1.283 or later does), so keeping Manual takes one
+  setting. Show them the lines below with `"defaultMode": "default"` and let them make or approve the edit. If
+  they decline, make no edit and go on to step 4. Do not describe Auto or Bypass permissions unless they ask.
+- **If they say prompts give them no trouble:** make no edit and go on to step 4. They may pin Manual if they
+  want Claude to ask first.
+- **If they say prompts get in the way:** show them the three choices below and let them pick. Say that
+  Manual is the safest, and that the other two trade some safety for fewer stops.
+
+The three choices:
+
+| choice | `defaultMode` value | what it does | good for | what can go wrong |
+|---|---|---|---|---|
+| Manual | `default` (the CLI also accepts `manual`) | Claude asks before each action that needs approval. Reads inside the working folders run without asking. | Sensitive work, unfamiliar code, and anyone who is unsure. | A session nobody is watching stops at the first prompt and waits. |
+| Auto | `auto` | Actions run without a routine prompt. A separate classifier model reviews each action before it runs and blocks the ones it judges risky: actions that go beyond what was asked, that target infrastructure it does not recognize, or that follow hostile text Claude read. | Long tasks, and reducing prompt fatigue. | The classifier reduces risk and does not remove it; the docs say it "does not guarantee safety". It needs a supported model, and your organization can turn it off. An action it blocks does not run. Claude is told why and carries on, the action is listed under **Recently blocked** in `/permissions` where the person can approve it, and after 3 blocks in a row or 20 in total Auto pauses and Claude Code asks again. In a non-interactive `claude -p` run there is no prompt to fall back to, so the blocked action is skipped. Each review adds a round trip, and on some accounts its requests count toward token usage. |
+| Bypass permissions | `bypassPermissions` | Every tool call runs with no prompt and no safety review, including deleting files and writing to the `.git` and `.claude` folders. | People who keep backups of everything that matters, keep secrets out of Claude's reach, and have hooks guarding what must never happen. The docs say to use it only in sandboxed containers or virtual machines. | Nothing stops a destructive command, and nothing stops a command that text from a web page, an email or a document talked Claude into. The docs say it offers no protection against prompt injection or unintended actions. A few calls still prompt in every mode (below), so an unattended session can still stop. |
+
+How to set it. The person makes the choice and the edit, or approves it when you show them the exact lines.
+Never change a permission setting on your own. Open (or create) `~/.claude/settings.json` in their home
+folder, add the lines to what the file already holds without removing anything in it, and use one value
+from the table:
+
+```
+{
+  "permissions": {
+    "defaultMode": "<default, auto or bypassPermissions>"
+  }
+}
+```
+
+The change applies to sessions started after it is saved. The status bar of a new terminal session shows
+`⏸ manual mode on`, `⏵⏵ auto mode on` or `⏵⏵ bypass permissions on`, which is how the person checks it took
+effect. The first time a person starts an interactive session with Bypass permissions on, Claude Code shows
+a warning they must accept; accepting writes `skipDangerousModePermissionPrompt: true` to the same file.
+Background sessions refuse to start in Bypass permissions until that has been accepted once in an
+interactive session. To turn Bypass permissions off for themselves, they can set
+`"permissions": { "disableBypassPermissionsMode": "disable" }` in the same file.
+
+Tell the person which sessions the setting reaches:
+
+- **New local sessions** in the terminal, and in the desktop app, which reads the same settings files. VS Code
+  conversations use `~/.claude/settings.json` only after the VS Code setting `claudeCode.initialPermissionMode`
+  and the mode last picked in the extension's mode indicator, and Bypass permissions there also needs the
+  **Allow dangerously skip permissions** toggle in the extension's settings. In the desktop app, Bypass
+  permissions needs the **Allow bypass permissions mode** toggle in the app's settings on Pro, Max and Ultra
+  plans; on Team and Enterprise plans the organization's policy decides.
+- **Desktop scheduled tasks** that have no mode of their own: the docs say that when the permission mode is left
+  unchanged, runs use the person's Claude Code settings. A task that has its own mode keeps it, and a session
+  started with `--permission-mode` keeps the mode from that flag. A mode picked in a local desktop session is
+  remembered per folder and outranks a `defaultMode` in the project's `.claude/` settings.
+- **Only the person's own settings, or managed settings, can turn on Bypass permissions or Auto.** A
+  `bypassPermissions` or `auto` value in a project's `.claude/settings.json` or `.claude/settings.local.json` does not
+  take effect, and the session starts in Manual (or, for `auto`, the built-in default). A value for another
+  mode in a project file can outrank the one in the person's own file, because a project value outranks a
+  user value.
+- **Cloud sessions do not read `~/.claude/settings.json`.** Bypass permissions is not available in a cloud
+  session. The person picks the mode in the mode dropdown on claude.ai/code, or from the **Permission**
+  row in the mobile app, when they create the task and while it runs. The modes offered there are Accept
+  edits, Plan and Auto.
+- **Hooks still run.** A `PreToolUse` hook runs before every tool call, whether or not the call needs
+  permission, and a hook that denies a call prevents it. A guard written as a `PreToolUse` hook, such as one
+  that refuses a command, therefore still applies under Bypass permissions. Git commit hooks, such as the
+  commit guards installed in step 4, are run by git and are not affected by the mode. A hook that times out does not
+  block the call unless the hook sets `onFailure: "block"`, so a guard that must hold should be tested, not assumed.
+- **A few actions prompt in every mode, Bypass permissions included.** They include calls that match an `ask`
+  rule, recognized `rm` and `rmdir` commands on critical paths such as a home folder or the filesystem root, and
+  tools that need the person to answer, such as a question to them. An unattended session can still wait on
+  one of these. Deny rules block in every mode.
+
+Settings and their rules change between Claude Code releases. If the person asks about a detail not stated
+here, check the Claude Code documentation page "Choose a permission mode" before answering.
+
 ## Step 4 - Create the first decision document and an entry
 
 `python <scripts>/orchdoc.py scaffold --doc o91 --dry-run` shows the document the tools would create for the

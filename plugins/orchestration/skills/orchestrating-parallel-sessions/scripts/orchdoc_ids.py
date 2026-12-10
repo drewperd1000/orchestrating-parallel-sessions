@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
 """ONE definition of what an OrchDoc entry id looks like. Every reader imports it from here.
-
-The built-in letters are D (decision), Q (question), W (work), T (to-do), F (finding), A (agreement), G (guard) and S (standing practice). Add your own with
-`python orchdoc_config.py set prefixes X=Experiment,Y=Yield`; the longest letters are tried first, so `XY12` is never read as `X` and `Y12`. `python orchdoc_ids.py` prints the letters in force.
 """
 import re
 
@@ -18,6 +15,7 @@ BUILTIN_MEANING = {
     "A": "Agreement",
     "G": "Guard",
     "Q": "Question", "S": "Standing practice",
+    "N": "Do today",
 }
 
 # Letters a bare label may not start with before a number (X-1, Y-3); see PRE_LABEL below.
@@ -40,8 +38,7 @@ def _extra_meaning():
 _EXTRA = _extra_meaning()
 MEANING = dict(BUILTIN_MEANING, **_EXTRA)
 
-PREFIXES = tuple(sorted(MEANING, key=lambda k: (-len(k), k))) if _EXTRA else \
-    ("D", "F", "W", "T", "A", "G", "Q", "S")
+PREFIXES = tuple(sorted(MEANING, key=lambda k: (-len(k), k)))
 
 ENTRY_ID = re.compile(r"\b(%s)(\d+)\b" % "|".join(PREFIXES))
 

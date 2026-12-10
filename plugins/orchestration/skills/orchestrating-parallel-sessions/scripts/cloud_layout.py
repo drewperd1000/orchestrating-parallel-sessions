@@ -60,6 +60,7 @@ MEMORY_INDEX = MEMORY_DIR + "/MEMORY.md"
 HOOKS_JSON = CLOUD_DIR + "/hooks.json"
 MANIFEST_JSON = CLOUD_DIR + "/MANIFEST.json"
 HOOK_STATUS_JSON = CLOUD_DIR + "/hook-status.json"
+HOOK_MODES_JSON = CLOUD_DIR + "/hook-modes.json"
 BUILD_RULES = CLOUD_DIR + "/BUILD-RULES.md"
 
 GENERATED_COPIES = (CLAUDE_MD, MEMORY_DIR) + RETIRED_COPIES
@@ -85,6 +86,7 @@ OUT_CLAUDE_MD = "global-rules.md"
 OUT_MEMORY_DIR = "memory"
 OUT_MEMORY_INDEX = "memory/MEMORY.md"
 OUT_HOOKS_JSON = "hooks.json"
+OUT_HOOK_MODES = "hook-modes.json"
 
 SOURCE_CLAUDE_MD = "CLAUDE.md"
 SOURCE_MEMORY_INDEX = "memory/MEMORY.md"
@@ -287,6 +289,45 @@ def validate_hooks(data):
     return problems
 
 
+# --- hook-modes.json -----------------------------------------------------------------------
+
+HOOK_MODE_VALUES = ("off", "warn", "block")
+
+
+def validate_hook_modes(data, hook_names=None):
+    """Problems with a hook-modes.json object, as a list of lines; [] when it is good.
+    With `hook_names` (hooks.json's script names), a key that is not one of those hooks without
+    its `.py` is a problem: a mode is never published for a hook that is not."""
+    problems = _need_format(data, "hook-modes.json")
+    if problems:
+        return problems
+    modes = data.get("modes")
+    if not isinstance(modes, dict):
+        return ["hook-modes.json: `modes` is not an object"]
+    read_by = data.get("read_by", {})
+    if not isinstance(read_by, dict):
+        return ["hook-modes.json: `read_by` is not an object"]
+
+    def bare(n):
+        n = str(n)
+        return (n[:-3] if n.lower().endswith(".py") else n).lower()
+
+    known = None if hook_names is None else {bare(n) for n in hook_names}
+    for key, by in read_by.items():
+        if key not in modes or not isinstance(by, str):
+            problems.append("hook-modes.json: read_by entry %r names no mode, or no hook" % (key,))
+    for key, mode in modes.items():
+        if not isinstance(key, str) or not re.match(r"^[a-z0-9_.-]+$", key):
+            problems.append("hook-modes.json: key %r is not a lower-case hook name" % (key,))
+        elif known is not None and key not in known and (
+                not isinstance(read_by.get(key), str) or bare(read_by[key]) not in known):
+            problems.append("hook-modes.json: %s is not a published hook, nor read by one" % key)
+        if mode not in HOOK_MODE_VALUES:
+            problems.append("hook-modes.json: %s has mode %r, not off, warn or block"
+                            % (key, mode))
+    return problems
+
+
 # --- MANIFEST.json -------------------------------------------------------------------------
 
 def validate_manifest(data):
@@ -397,6 +438,16 @@ def read_hooks(repo_root):
     """`.shared/cloud/hooks.json` under `repo_root`, validated; returns its `hooks` list."""
     data = _load(cloud_root(repo_root) / "hooks.json", "hooks.json")
     return _checked(data, validate_hooks(data))["hooks"]
+
+
+def read_hook_modes(repo_root, hook_names=None):
+    """`.shared/cloud/hook-modes.json` under `repo_root`, validated; returns its `modes` object,
+    or {} when the file is not there (a copy published before the file existed)."""
+    p = cloud_root(repo_root) / "hook-modes.json"
+    if not p.is_file():
+        return {}
+    data = _load(p, "hook-modes.json")
+    return _checked(data, validate_hook_modes(data, hook_names))["modes"]
 
 
 def read_manifest(repo_root):

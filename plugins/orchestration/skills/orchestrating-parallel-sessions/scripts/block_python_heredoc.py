@@ -2,11 +2,6 @@
 
 <!-- subject: claude-tooling -->
 
-  "\\b"           -> a literal 0x08 BACKSPACE byte, so the regex matched nothing, silently
-  "C:\\Users\\..." -> SyntaxError: 'unicodeescape' codec can't decode
-  "\\d"           -> SyntaxWarning: invalid escape sequence
-  "\\\\b" vs "\\b"  -> an assertion comparing two strings that differ only in escaping
-
 Condition 3 is what keeps this from becoming a nuisance. A heredoc carrying a commit message,
 a JSON blob or plain prose has no backslashes and passes untouched - and those are the uses the
 tooling docs actively recommend. A blanket ban on heredocs would be wrong AND would be

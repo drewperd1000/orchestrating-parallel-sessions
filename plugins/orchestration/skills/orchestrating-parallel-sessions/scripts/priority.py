@@ -6,7 +6,9 @@ weighting a signal that has already been applied is how a ranking launders the i
 started from as a judgement.
 """
 import re
+import sys
 from datetime import date, datetime
+from pathlib import Path
 
 # The one word. A scale re-invents the collapse described above; one mark stays meaningful
 # because most entries do not carry it.
@@ -16,9 +18,12 @@ PRIORITY_RE = re.compile(
     r"^\*\*Priority:\*\*\s*(NOW)\b\s*(?:\(\s*proposed(?:\s+by\s+(o\d+)\??)?\s*\))?",
     re.M | re.I)
 
-PROPOSE_TIERS = ("NOW", "High", "Medium", "Low", "Don't do")
+PROPOSE_TIERS = ("NOW", "Critical", "High", "Medium", "Low", "Don't do")
+PROPOSE_LEVELS = ("Critical", "High")
+CATEGORIES = ("launch-blocking", "money", "security-legal", "data-loss", "blocks-another-orch")
+_CATEGORY_RE = re.compile(r"^(%s)[ \t]*:[ \t]*(\S.*)$" % "|".join(CATEGORIES), re.I)
 PROPOSAL_RE = re.compile(
-    r"^\*\*Priority:\*\*[ \t]*(NOW|High|Medium|Low|Don['’]t do)[ \t]*"
+    r"^\*\*Priority:\*\*[ \t]*(NOW|Critical|High|Medium|Low|Don['’]t do)[ \t]*"
     r"\([ \t]*proposed(?:[ \t]+by[ \t]+(o\d+)\??)?[ \t]*\)(?:[ \t]*[-–—][ \t]*(.*?))?[ \t]*$",
     re.M | re.I)
 
@@ -32,6 +37,39 @@ def proposal_of(body):
     return tier, (m.group(2) or "?"), (m.group(3) or "").strip()
 
 
+def split_why(why):
+    """(category, what it blocks) from a proposal's text, or (None, text) when it has neither."""
+    m = _CATEGORY_RE.match((why or "").strip())
+    return (m.group(1).lower(), m.group(2).strip()) if m else (None, (why or "").strip())
+
+
+def proposed_level(body):
+    """(level, proposer, category, what) for a Critical or High proposal with a valid category and
+    a what-it-blocks text, else None."""
+    p = proposal_of(body)
+    if not p or p[0] not in PROPOSE_LEVELS:
+        return None
+    cat, what = split_why(p[2])
+    return (p[0], p[1], cat, what) if cat and what else None
+
+
+def level_info(body):
+    """What the Reader shows as a badge: None, or a dict
+    {level, mine (the human's bare mark), proposer, category, what}. Any tier, legacy ones included."""
+    ch = choice_of(body)
+    if ch:
+        return {"level": ch, "mine": True, "proposer": "", "category": "", "what": ""}
+    mark, proposer = explicit_of(body)
+    if mark and not proposer:
+        return {"level": MARK, "mine": True, "proposer": "", "category": "", "what": ""}
+    p = proposal_of(body)
+    if not p:
+        return None
+    cat, what = split_why(p[2])
+    return {"level": p[0], "mine": False, "proposer": p[1], "category": cat or "",
+            "what": what}
+
+
 def explicit_of(body):
     m = PRIORITY_RE.search(body or "")
     if not m:
@@ -40,8 +78,8 @@ def explicit_of(body):
     return MARK, (m.group(2) or "?") if proposed else None
 
 
-CHOICES = ("NOW", "High", "Medium", "Low", "Hold for Review", "Don't do")
-CHOICE_CLASS = {"NOW": "A", "High": "B", "Medium": "C", "Low": "C", "Hold for Review": "C",
+CHOICES = ("NOW", "Critical", "High", "Medium", "Low", "Hold for Review", "Don't do")
+CHOICE_CLASS = {"NOW": "A", "Critical": "B", "High": "B", "Medium": "C", "Low": "C", "Hold for Review": "C",
                 "Don't do": "D"}
 DONT_DO = "Don't do"
 _CHOICE_LINE = re.compile(r"^\*\*Priority:\*\*[ \t]*(.+?)[ \t]*$", re.M)
@@ -132,8 +170,15 @@ def rank_key(entry_id, body, sibling_bodies, today=None, counts=None):
     """A sort key. Lower sorts FIRST. Every component is explainable on its own.
     """
     mark, proposed = explicit_of(body)
-    humans = 0 if (mark and not proposed) else 2
-    humans = {"High": 1, "Low": 3, "Hold for Review": 4, "Don't do": 5}.get(choice_of(body), humans)
+    humans = 0 if (mark and not proposed) else 5
+    ch = choice_of(body)
+    if ch:
+        humans = {"NOW": 0, "Critical": 1, "High": 2, "Low": 6, "Hold for Review": 7,
+                 "Don't do": 8}.get(ch, humans)
+    elif humans == 5:
+        pl = proposed_level(body)
+        if pl:
+            humans = 3 if pl[0] == "Critical" else 4
     refs = _refs(entry_id, sibling_bodies, counts)
     age = age_days(_opened(body), today) or 0
     return (humans, -refs, -age, entry_id)
@@ -195,3 +240,164 @@ _OPENED = re.compile(r"\*\*Opened:\*\*\s*([0-9]{4}-[0-9]{2}-[0-9]{2})")
 def _opened(body):
     m = _OPENED.search(body or "")
     return m.group(1) if m else None
+
+
+QUEUE_CLASSES = ("A", "B", "C")
+_CLASS_REASON = re.compile(r"^\*\*Class:\*\*[ \t]*[A-D]\b[ \t]*[-–—:]?[ \t]*(.*?)[ \t]*$",
+                           re.M)
+
+
+def _base_class(body):
+    c = class_of(body)
+    if c == "A" and choice_of(body) != "NOW":
+        return "B"
+    return c
+
+
+_QUALIFIED_ID = re.compile(r"(?<![A-Za-z0-9])(o\d+):(?=[A-Z]{1,2}\d{1,4}[a-z]?(?![A-Za-z0-9]))")
+
+
+def _drop_foreign(body, doc):
+    if not doc or not body:
+        return body
+    out, pos = [], 0
+    for m in _QUALIFIED_ID.finditer(body):
+        if m.group(1) == doc:
+            continue
+        tok = _ID_TOKEN.match(body, m.end())
+        out.append(body[pos:m.start()])
+        pos = tok.end() if tok else m.end()
+    out.append(body[pos:])
+    return "".join(out)
+
+
+def _lifters(bodies, doc=None):
+    """{entry_id: count} of declared dependencies from the open A and B bodies among `bodies`."""
+    return blocker_counts([_drop_foreign(b, doc) for b in bodies
+                           if _base_class(b) in ("A", "B")])
+
+
+def _lifted(entry_id, body, lifters):
+    c = _base_class(body)
+    if c in (None, "C") and lifters.get(entry_id, 0):
+        return "B"
+    return c or "C"
+
+
+def effective_class(entry_id, body, sibling_bodies, doc=None):
+    """A, B, C or D for one open entry. `sibling_bodies` are the other open entries' bodies;
+    `doc` is the document's name, so a dependency on another document's entry is not read
+    as one on this document's entry with the same number."""
+    return _lifted(entry_id, body, _lifters(sibling_bodies, doc))
+
+
+def classes_for_doc(entries, doc=None):
+    """({"A": [(id, body)], "B": [...], "C": [...], "D": [...]}, [ids with no class]).
+
+    `entries` is [(id, body)] for the open W entries of one document, in document order;
+    `doc` is that document's name (see `effective_class`).
+    """
+    lifters = _lifters([b for _i, b in entries], doc)
+    groups = {"A": [], "B": [], "C": [], "D": []}
+    unclassed = []
+    for eid, b in entries:
+        groups[_lifted(eid, b, lifters)].append((eid, b))
+        if class_of(b) is None:
+            unclassed.append(eid)
+    return groups, unclassed
+
+
+def _id_key(entry_id):
+    m = re.match(r"^([A-Za-z]*)(\d+)(.*)$", entry_id or "")
+    return (m.group(1), int(m.group(2)), m.group(3)) if m else (entry_id or "", 0, "")
+
+
+def queue(docs, today=None):
+    """Every open entry across `docs` ({doc name: [(id, body)]}) in reading order.
+
+    Returns [(doc, id, body, class)]: class A, B, C; inside a class oldest `**Opened:**` first
+    (an entry with no date after the dated ones), ties by doc name then id. D is never queued.
+    """
+    rows = []
+    for doc, entries in docs.items():
+        groups, _un = classes_for_doc(entries, doc)
+        for cls in QUEUE_CLASSES:
+            for eid, b in groups[cls]:
+                age = age_days(_opened(b), today)
+                rows.append((QUEUE_CLASSES.index(cls), age is None, -(age or 0), doc,
+                             _id_key(eid), eid, b, cls))
+    rows.sort(key=lambda r: r[:5])
+    return [(r[3], r[5], r[6], r[7]) for r in rows]
+
+
+def class_reason(body):
+    """What the human's own choice says, else the text after the letter on the `**Class:**` line."""
+    ch = choice_of(body)
+    if ch:
+        return "the human chose %s" % ch
+    m = _CLASS_REASON.search(body or "")
+    return m.group(1) if m else ""
+
+
+def _title(entry):
+    t = entry.get("title") or ""
+    return re.sub(r"^[^\w]*%s\b\s*[-–—:]?\s*" % re.escape(entry.get("id") or ""), "",
+                  t).strip()
+
+
+def open_entries(doc_path):
+    """[(id, title, body)] for the open W entries of one OrchDoc file (orchdoc's own parser)."""
+    import orchdoc as od
+    lines = Path(doc_path).read_text(encoding="utf-8").splitlines()
+    entries, _ = od.parse_entries(lines)
+    return [(e["id"], _title(e), e["body"]) for e in entries
+            if not e.get("archived") and re.match(r"^W\d", e["id"])
+            and od.status_of(e["body"]) == "OPEN"]
+
+
+def _doc_name(path):
+    return re.sub(r"^ORCHESTRATOR-DECISIONS-|\.md$", "", Path(path).name)
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(prog="priority.py",
+                                 description="Open W entries by class and queue order.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("classes", help="one document's open W entries grouped by class")
+    c.add_argument("--doc", required=True, help="o99, ORCHESTRATOR-DECISIONS-o99.md or a path")
+    sub.add_parser("queue", help="the fleet queue: class order, then oldest first")
+    args = ap.parse_args(argv)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import orchdoc as od
+    if args.cmd == "classes":
+        doc = od.resolve_doc_arg(args.doc)
+        if not doc or not Path(doc).exists():
+            print("no such doc: %s" % doc, file=sys.stderr)
+            return 2
+        items = open_entries(doc)
+        titles = {i: t for i, t, _b in items}
+        groups, unclassed = classes_for_doc([(i, b) for i, _t, b in items], _doc_name(doc))
+        for cls in ("A", "B", "C", "D"):
+            print("Class %s%s (%d)" % (cls, " (never queued)" if cls == "D" else "",
+                                       len(groups[cls])))
+            for eid, b in groups[cls]:
+                tag = " [unclassed]" if eid in unclassed else ""
+                why = class_reason(b)
+                print("  %s  %s%s%s" % (eid, titles.get(eid, ""), tag, "  - " + why if why else ""))
+        if unclassed:
+            print("Unclassed (counted as C): %s" % ", ".join(unclassed))
+        return 0
+    docs, titles = {}, {}
+    for p in sorted(Path(od.PROJECTS).glob("ORCHESTRATOR-DECISIONS-o*.md")):
+        name = _doc_name(p)
+        items = open_entries(p)
+        docs[name] = [(i, b) for i, _t, b in items]
+        titles.update({(name, i): t for i, t, _b in items})
+    for doc, eid, _b, cls in queue(docs):
+        print("%s  %s:%s  %s" % (cls, doc, eid, titles.get((doc, eid), "")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

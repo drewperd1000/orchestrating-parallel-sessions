@@ -84,6 +84,68 @@ def writer_args(doc_path, eid, choice, reason="", now=None, own_doc=None):
     return args
 
 
+DONE_PREFIX = "DONE: "
+_COPY_RE = re.compile(r"\s*\(copy (\d+) of (\d+) of this sub-item\)\s*$")
+_BOX_LINE_RE = orchdoc.TODO_BOX_LINE_RE
+
+
+def _key(text):
+    """The text compared: letters and digits only, lower case, so the page's HTML round trip
+    and the note writer's sanitizing cannot make the same words differ."""
+    return re.sub(r"[^0-9a-z]+", "", (text or "").lower())
+
+
+def is_todo(eid):
+    return bool(re.match(r"^T\d", eid or ""))
+
+
+def todo_open_boxes(body):
+    """[(offset, key)] for each unticked, unstruck box of an entry body, with the key of its
+    whole text (its first line and the lines that continue it, as the page joins them).
+    The boxes are found by `orchdoc.todo_box_spans`, the same finder `orchdoc.py tick-box` uses."""
+    return [(off, _key(text)) for off, _last, text in orchdoc.todo_box_spans(body)]
+
+
+def done_note_keys(body):
+    """A note naming a copy ("(copy 2 of 3 of this sub-item)") is kept as (key, n).
+    """
+    keys = {}
+    for n in orchdoc.parse_notes(body):
+        if (n.get("kind") or "").upper() != "INSTRUCTION" or orchdoc._note_by_agent(n.get("who")):
+            continue
+        if (n.get("ack") or "").startswith("deleted by "):
+            continue
+        t = orchdoc.note_display(n).strip()
+        if not t.startswith(DONE_PREFIX):
+            continue
+        t = t[len(DONE_PREFIX):]
+        c = _COPY_RE.search(t)
+        k = (_key(_COPY_RE.sub("", t)), int(c.group(1))) if c else (_key(t), 1)
+        keys[k] = 1
+    return keys
+
+
+def done_note_ticks(body):
+    """The offsets of the open boxes in `body` that the human has marked Done with a note."""
+    keys, nth, ticks = done_note_keys(body), {}, []
+    for off, k in todo_open_boxes(body):
+        nth[k] = nth.get(k, 0) + 1
+        if k and (k, nth[k]) in keys:
+            ticks.append(off)
+    return ticks
+
+
+def todo_boxes_left(body):
+    """How many of a to-do's open boxes the human has not yet marked Done."""
+    return len(todo_open_boxes(body)) - len(done_note_ticks(body))
+
+
+def _tick_done_boxes(lines, e):
+    s, t = e["line"] - 1, orchdoc._entry_end(e)
+    for off in done_note_ticks("\n".join(lines[s:t])):
+        lines[s + off] = _BOX_LINE_RE.sub(r"\1[x]\2\3", lines[s + off], count=1)
+
+
 # ------------------------------------------------------------------------------------------
 # THE CHANGE ON A LIST OF LINES
 # ------------------------------------------------------------------------------------------
@@ -170,18 +232,103 @@ def _do(lines, eid, op):
             eid, (cur or "closed").upper())
     if eid[:1] == "Q" and (status or "").upper() == STATUS_FOR["done"]:
         orchdoc.tick_reply_boxes(lines, e["line"] - 1, orchdoc._entry_end(e))
-    why = orchdoc.apply_resolve(lines, eid, status, op.get("ruling") or "", op.get("depends"),
-                                False, op.get("who") or WHO, stamp)
+    if is_todo(eid) and (status or "").upper() == STATUS_FOR["done"]:
+        _tick_done_boxes(lines, e)
+    close = op.get("close")
+    if close == "finish":
+        if (status or "").upper() != STATUS_FOR["done"]:
+            return "only Done can tick every box as finished"
+        _tick_all_at_close(lines, _find(lines, eid), op.get("at") or clock_hhmm())
+    elif close == "override":
+        _write_override_line(lines, _find(lines, eid), op.get("at") or clock_hhmm())
+    elif close:
+        return "unknown way to close over open boxes: %r" % close
+    why =orchdoc.apply_resolve(lines, eid, status, op.get("ruling") or "", op.get("depends"),
+                                False, op.get("who") or WHO, stamp,
+                                allow_open_boxes=(close == "override"))
     if why:
         return why.replace("[REFUSE] ", "")
     ents = _entries(lines)
     e = _find(lines, eid, live_only=True)
     if e is None:
         return "%s could not be found again after the change" % eid
-    if orchdoc.archive_holds(e["body"], orchdoc.follows_stopsign_convention(ents),
-                             eid) is not None:
+    if close != "override" and orchdoc.archive_holds(
+            e["body"], orchdoc.follows_stopsign_convention(ents), eid) is not None:
         return None                       # stays where it is: see the module note
-    return orchdoc._move_to_completed(lines, eid, status, "")
+    # An override moves the entry to §99 with its boxes open: §99 is the one place
+    # `orchdoc.py check` accepts a closed entry with an open box (E-DONEOPENBOX).
+    return orchdoc._move_to_completed(lines, eid, status, "", allow_open=(close == "override"))
+
+
+FINISH_TAG = " (ticked by the human at close, %s PT)"
+OVERRIDE_FIELD = "**the human override:**"
+BOX_QUOTE_MAX = 300
+
+
+def box_quote(text):
+    """A box's text on one line, cut at BOX_QUOTE_MAX characters with "..." when it is longer."""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return t if len(t) <= BOX_QUOTE_MAX else t[:BOX_QUOTE_MAX - 3].rstrip() + "..."
+
+
+def clock_hhmm(now=None):
+    """`13:33`: this computer's local clock; never UTC."""
+    return (now or datetime.now()).strftime("%H:%M")
+
+
+def _entry_box_spans(lines, e):
+    s, t = e["line"] - 1, orchdoc._entry_end(e)
+    return s, orchdoc.todo_box_spans("\n".join(lines[s:t]))
+
+
+def blocking_boxes(lines, eid, status):
+    """The text of each box that would refuse the human's Done / Superseded on `eid`, after the
+    ticks `_do` makes first (a question's reply box, a to-do's legacy DONE notes). [] when the
+    entry is not live here or nothing would block it. `lines` is not changed."""
+    work = list(lines)
+    e = _find(work, eid, live_only=True)
+    if e is None or (orchdoc.status_of(e["body"]) or "").upper() in orchdoc.TERMINAL_STATUS:
+        return []
+    up = (status or "").upper()
+    if eid[:1] == "Q" and up == STATUS_FOR["done"]:
+        orchdoc.tick_reply_boxes(work, e["line"] - 1, orchdoc._entry_end(e))
+    if is_todo(eid) and up == STATUS_FOR["done"]:
+        _tick_done_boxes(work, e)
+    e = _find(work, eid, live_only=True)
+    s, t = e["line"] - 1, orchdoc._entry_end(e)
+    if not orchdoc.open_boxes("\n".join(work[s:t])):
+        return []
+    return [box_quote(text) for _a, _b, text in orchdoc.todo_box_spans("\n".join(work[s:t]))]
+
+
+def _tick_all_at_close(lines, e, at):
+    s, spans = _entry_box_spans(lines, e)
+    for first, last, _text in spans:
+        lines[s + first] = _BOX_LINE_RE.sub(r"\1[x]\2\3", lines[s + first], count=1)
+        lines[s + last] = lines[s + last].rstrip() + FINISH_TAG % at
+
+
+def _write_override_line(lines, e, at):
+    s, spans = _entry_box_spans(lines, e)
+    texts = ['"%s"' % box_quote(t) for _a, _b, t in spans]
+    what = ("with open box: %s" % texts[0]) if len(texts) == 1 else \
+        ("with open boxes: %s" % "; ".join(texts)) if texts else "with no open box"
+    t = orchdoc._entry_end(e)
+    at_line = t
+    while at_line > s + 1 and not lines[at_line - 1].strip():
+        at_line -= 1
+    lines[at_line:at_line] = ["", "%s closed at %s PT %s." % (OVERRIDE_FIELD, at, what)]
+
+
+def _drop_empty_section(lines, name):
+    span = orchdoc._section_span(lines, name=name)
+    if span is None or any(x.strip() for x in lines[span[0] + 1:span[1]]):
+        return
+    del lines[span[0]:span[1]]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if span[0] < len(lines):
+        lines.insert(span[0], "")
 
 
 def _undo(lines, eid, u):
@@ -207,6 +354,8 @@ def _undo(lines, eid, u):
         if span is None:
             return "the section %s that %s came from is not in this document" % (u.get("num"), eid)
         orchdoc._insert_in_section(lines, span, eid, blk)
+        if u.get("created"):
+            _drop_empty_section(lines, u["created"])
     else:
         lines[s:t] = blk + [""] * tail
     back = _find(lines, eid, live_only=True)
@@ -231,6 +380,11 @@ def make_undo(pre_lines, post_lines, eid):
         if j1 == j2:
             return None                   # a pure deletion has no place to be put back
         hunks.append({"old": a[i1:i2], "new": b[j1:j2]})
-    return {"hunks": hunks, "moved": bool(e1.get("archived")),
+    undo = {"hunks": hunks, "moved": bool(e1.get("archived")),
             "num": _section_num(pre_lines, e0),
             "prev": (orchdoc.status_of(e0["body"]) or "").upper()}
+    name = orchdoc.WITHDRAWN_INTO
+    if (undo["moved"] and orchdoc._section_span(pre_lines, name=name) is None
+            and orchdoc._section_span(post_lines, name=name) is not None):
+        undo["created"] = name
+    return undo
