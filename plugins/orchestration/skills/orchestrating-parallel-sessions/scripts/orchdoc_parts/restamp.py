@@ -1,0 +1,630 @@
+# orchdoc part "restamp": lines moved unchanged from orchdoc.py, run there by _include("restamp"); not importable alone.
+
+
+def cmd_restamp(args):
+    """Write an Attested-by clause onto ONE entry's plate line, with the bar applied first.
+    """
+    doc = resolve_doc_arg(args.doc)
+    if not doc or not doc.exists():
+        print("no such doc: %s" % doc, file=sys.stderr)
+        return 2
+    if refuse_if_not_mine(doc, "restamp", getattr(args, "not_mine", False)):
+        return 1
+
+    why = (args.because or "").strip()
+    if len(why) < MIN_ATTESTATION_CHARS or RUBBER_STAMP_RE.match(why):
+        print("[REFUSE] --because must NAME WHAT MOVED and why the entry survives it "
+              "(%d+ chars)." % MIN_ATTESTATION_CHARS, file=sys.stderr)
+        print("         'still current' / 'no change' is what E-RUBBERSTAMP exists to stop,",
+              file=sys.stderr)
+        print("         and refusing it here costs a retry instead of a lint round-trip.",
+              file=sys.stderr)
+        print("         `check --doc %s` names the mover and, for an OrchDoc, the entry ids"
+              % args.doc, file=sys.stderr)
+        print("         that commit actually touched.", file=sys.stderr)
+        return 1
+
+    who = args.by or actor_for(doc)
+    if who.endswith("?"):
+        print("[REFUSE] I can only INFER that you are %s, and an attestation records WHO"
+              % who[:-1], file=sys.stderr)
+        print("         checked something. Say it explicitly:", file=sys.stderr)
+        print("           --by %s          (this call only)" % who[:-1], file=sys.stderr)
+        print("           ORCHDOC_ME=%s    (every call in this session)" % who[:-1],
+              file=sys.stderr)
+        return 1
+    rc = write_restamp(doc, args.id, why, who, args.at or _now_iso())
+    if rc == 0:
+        _warn_repeat_mover(doc, args.id, why)
+        print_needle_hints(doc, [args.id])
+        print("NEXT: orchdoc.py check --doc %s   then commit --doc %s --commit"
+              % (args.doc, args.doc))
+    return rc
+
+
+def _heading_names_id(doc_text, eid):
+    rows = doc_text.split("\n")
+    fz = fenced_lines(rows)
+    pat = re.compile(r"^#{1,6}\s.*\b%s\b" % re.escape(eid))
+    return any(i not in fz and pat.match(r) for i, r in enumerate(rows))
+
+
+def _warn_repeat_mover(doc, eid, why):
+    """Say so when this entry has now been attested 3+ times against the SAME artifact.
+    """
+    try:
+        text = doc.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    body, found = [], False
+    _rows = text.split("\n")
+    _fz = fenced_lines(_rows)
+    for _i, raw in enumerate(_rows):
+        if _i in _fz:
+            continue
+        m = re.match(r"^#{3,6}\s+[^A-Za-z0-9]*([A-Z]{1,3}\d+[a-z]?)\b", raw)
+        if m:
+            if found:
+                break
+            found = m.group(1) == eid
+            continue
+        if found:
+            body.append(raw)
+    names = re.compile(r"([A-Za-z0-9][\w.-]*\.(?:md|py|ts|tsx|json))")
+    seen = []
+    for raw in body:
+        s = re.search(r"\*\*Attested-by:\*\*[^-]*-\s*(.*)", raw)
+        if s:
+            hit = names.findall(s.group(1))
+            if hit:
+                seen.append(hit[0])
+    mine = names.findall(why or "")
+    if mine:
+        seen.append(mine[0])
+    if not seen:
+        return
+    top = max(set(seen), key=seen.count)
+    n = seen.count(top)
+    if n < 3:
+        return
+    print()
+    print("  [NOTE] %s has now been attested %d times naming %s." % (eid, n, top))
+    print("         That is usually fine - some entries rest on a file that changes often.")
+    print("         But it is also where a WRONG cause hides: one entry carried five stamps")
+    print("         repeating one false reason, and the real fix was a single missing line.")
+    print("         Worth asking once: is the cause still the cause, or just the last answer?")
+
+
+def write_restamp(doc, eid, why, who, stamp):
+    """Record one attestation on `eid` BENEATH its plate line in `doc`. The write, alone.
+
+    Every prior justification is migrated, never dropped, and the operation is IDEMPOTENT
+    in both directions - re-running it on an entry whose plate line has already grown
+    SHORTENS that line, and re-running it on a stamped entry writes nothing at all.
+    """
+        # `expect` is the RAW text, so a landing that arrives between this
+    # read and the write below refuses instead of being erased.
+    _before_txt = doc.read_text(encoding="utf-8")
+    lines = _before_txt.splitlines()
+    entries, _ = parse_entries(lines)
+    match = [e for e in entries if e["id"] == eid]
+    if not match:
+        print("[REFUSE] no entry with id %s in %s" % (eid, doc.name), file=sys.stderr)
+        return 1
+    if len(match) > 1:
+        print("[REFUSE] id %s appears %d times - fix E-DUPID first" % (eid, len(match)),
+              file=sys.stderr)
+        return 1
+    e = match[0]
+
+    # ONE LINE, ONE STAMP. `--because` arrives from a shell and may carry newlines; a stamp
+    # that wraps into a second physical line is a second line the plate has to hold, and
+    # `reviewed_of` would read the wrap as continuation prose. Collapse it here, once.
+    why = re.sub(r"\s+", " ", why).strip()
+
+    end = e["line"] + len(e["body"].splitlines())
+    si = None
+    for i in range(e["line"] - 1, min(end, len(lines))):
+        if "**Status:**" in lines[i]:
+            si = i
+            break
+    if si is None:
+        si = e["line"] - 1
+        no_status = True
+    else:
+        no_status = False
+
+    fi = si + 1
+    if no_status:
+        # No field block exists - the stamp is the first thing under the
+        # heading, and the scan below would otherwise walk into the prose.
+        while fi < len(lines) and not lines[fi].strip():
+            fi += 1
+
+    others, prior = [], []
+    while fi < min(end, len(lines)):
+        stripped = lines[fi].strip()
+        if not stripped:
+            break                                   # the blank line closes the field block
+        if not stripped.startswith("**"):
+            # a continuation only if a field is open above it, and only if it is prose
+            if not others or stripped.startswith(("- ", "* ", "#", ">", "|")):
+                break
+            others.append(lines[fi])
+            fi += 1
+            continue
+        if STAMP_LINE_RE.match(lines[fi]):
+            prior.extend(split_stamps(lines[fi])[1])
+        else:
+            others.append(lines[fi])
+        fi += 1
+
+    plate, inline = split_stamps(lines[si])
+
+    rich = [s for s in inline if s[1] or s[2]]
+    bare = [s for s in inline if not (s[1] or s[2])]
+    prior = rich + prior
+    if not prior and bare:
+        prior = bare[:1]
+
+    stamps, seen = [], set()
+    already = any(s[0] == stamp and s[1].lower() == who.lower() for s in prior)
+    for s in ([] if already else [(stamp, who, why)]) + prior:
+        key = (s[0], s[1].lower(), s[2])
+        if key in seen:
+            continue
+        seen.add(key)
+        stamps.append(s)
+    if not stamps:
+        stamps = [(stamp, who, why)]
+    # Newest first, and a stable sort keeps same-timestamp stamps in the order written.
+    stamps.sort(key=lambda s: s[0], reverse=True)
+
+    new_block = others + [render_stamp(*s) for s in stamps]
+
+    if no_status:
+        # The Reviewed date rides on the stamp itself, which is the only record there is.
+        if lines[si + 1:fi] == new_block:
+            print("[ok] %s already carries a stamp at %s" % (eid, stamp))
+            return 0
+        lines[si + 1:fi] = new_block
+    else:
+        new_status = "%s - **Reviewed:** %s" % (plate, stamps[0][0])
+        if lines[si] == new_status and lines[si + 1:fi] == new_block:
+            print("[ok] %s already carries a stamp at %s" % (eid, stamp))
+            return 0
+
+        lines[si] = new_status
+        lines[si + 1:fi] = new_block
+    write_doc(doc, "\n".join(lines) + "\n", expect=_before_txt)
+
+    after, _ = parse_entries(doc.read_text(encoding="utf-8").splitlines())
+    got = next((reviewed_of(x["body"]) for x in after if x["id"] == eid), (None, None))
+    if got[0] != stamps[0][0]:
+        print("[FAILED] %s reads %s after the write, not %s - the edit did NOT take."
+              % (eid, got[0] or "no stamp", stamps[0][0]), file=sys.stderr)
+        return 1
+    print("[RESTAMPED] %s in %s" % (eid, doc.name))
+    print("            %s at %s" % (who, stamp))
+    if len(stamps) > 1:
+        print("            plate line now %d chars; %d stamp(s) beneath it"
+              % (len(plate if no_status else new_status), len(stamps)))
+    return 0
+
+
+def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="orchestrator",
+                  stamp=None, doc_name="the doc", allow_open_boxes=False):
+    """The edit `resolve` makes, on `lines` (changed in place). -> None, or the refusal text.
+    """
+    stamp = stamp or _now_iso()
+    entries, _ = parse_entries(lines)
+    match = [e for e in entries if e["id"] == eid]
+    if not match:
+        return "[REFUSE] no entry with id %s in %s" % (eid, doc_name)
+    if len(match) > 1:
+        return "[REFUSE] id %s appears %d times - fix E-DUPID first" % (eid, len(match))
+    e = match[0]
+
+    status = status.upper()
+    if status in TERMINAL_STATUS:
+        _s, _t = e["line"] - 1, _entry_end(e)
+        if eid[:1] == "Q" and status in ("RESOLVED", "ANSWERED"):
+            tick_reply_boxes(lines, _s, _t)
+        _boxes = open_boxes("\n".join(lines[_s:_t]))
+        if _boxes and not allow_open_boxes:
+            return open_box_refusal(eid, status, _boxes, e["line"])
+        e = [x for x in parse_entries(lines)[0] if x["id"] == eid][0]
+    changed = False
+    end = e["line"] + len(e["body"].splitlines())
+    for i in range(e["line"], min(end, len(lines))):
+        m = STATUS_RE.search(lines[i])
+        if not m:
+            continue
+        lines[i] = lines[i][:m.start(1)] + status + lines[i][m.end(1):]
+        lines[i] = re.sub(r"\*\*Enriched:\*\*\s*\w+", "**Enriched:** YES", lines[i])
+
+        # CARRY THE HEADING MARKER WITH THE STATUS. The marker is DERIVED from the status,
+        # so changing one without the other is the drift E-MARKERDRIFT exists to catch -
+        # and `resolve` was creating it on every single call. The user then saw a failing
+        # check immediately after a successful resolve, which is the cry-wolf failure:
+        # the gate firing on the tool's own output teaches the reader that red is normal.
+        want_mark = STATUS_MARKER.get(status)
+        if want_mark:
+            h = e["line"] - 1
+            if 0 <= h < len(lines) and lines[h].lstrip().startswith("#"):
+                bare = re.sub(r"^(#+)\s*(?:%s)?\s*" % "|".join(
+                    re.escape(v) for v in set(STATUS_MARKER.values())),
+                    r"\1 ", lines[h]).rstrip()
+                hashes, _, rest = bare.partition(" ")
+                lines[h] = "%s %s %s" % (hashes, want_mark, rest.strip())
+        note = "**Resolved %s:** %s" % (stamp, sanitize_body(ruling))
+        end_i = e["line"] + len(e["body"].splitlines())
+        existing = [j for j in range(e["line"], min(end_i, len(lines)))
+                    if lines[j].startswith("**Resolved ")]
+        if existing:
+            lines[existing[0]] = note
+            for j in reversed(existing[1:]):
+                del lines[j]
+        else:
+            lines.insert(i + 1, "")
+            lines.insert(i + 2, note)
+        changed = True
+        break
+    if not changed:
+        if not adopt:
+            return ("[REFUSE] entry %s has no Status field to flip.\n"
+                    "         Expected a line like:  %s\n"
+                    "         Re-run with --adopt to insert one, or use `migrate`"
+                    " for the whole doc." % (eid, STATUS_CANONICAL))
+        field = ("**Status:** %s - **Owner:** the human - **Enriched:** YES" % status)
+        lines.insert(e["line"], "")
+        lines.insert(e["line"] + 1, field)
+        lines.insert(e["line"] + 2, "")
+        lines.insert(e["line"] + 3,
+                     "**Resolved %s:** %s" % (stamp, sanitize_body(ruling)))
+        changed = True
+
+    if changed:
+        att = ("**Attested-by:** %s at %s - ruled in this session; the ruling text above "
+               "states what was decided and the Depends edge states what it rests on"
+               % (sanitize_field(who, 40), stamp))
+        if not any(l.startswith("**Attested-by:**")
+                   for l in lines[e["line"]:e["line"] + 8]):
+            for k in range(e["line"], min(len(lines), e["line"] + 8)):
+                if lines[k].startswith("**Status:**"):
+                    lines.insert(k + 1, att)
+                    break
+
+    if changed and depends:
+        dep_line = "**Depends:** %s" % sanitize_field(refuse_if_too_long(depends, 200, "depends"), 200)
+        already = any(l.startswith("**Depends:**")
+                      for l in lines[e["line"]:e["line"] + 6])
+        if not already:
+            for k in range(e["line"], min(len(lines), e["line"] + 6)):
+                if lines[k].startswith("**Status:**"):
+                    lines.insert(k + 1, dep_line)
+                    break
+
+    return None
+
+
+def _resolve_for_reader(args, doc):
+    """
+    The same edit as `resolve` (`apply_resolve`, then the move to §99 that `archive` would make),
+    made as a Reader change: under the doc's lock, journalled in the landing queue
+    (`--queue-landing`) so the worker lands it, answered as one JSON line, and recorded by
+    client id so a resend writes nothing. No model is involved anywhere.
+
+    `--undo-json` is the "undo" a first call returned; it puts the entry back as it was.
+    Prints {"ok", "action", "id", "doc", "status", "landed", "land_detail", "queued", "undo"}.
+    """
+    try:
+        undo_in = json.loads(args.undo_json) if getattr(args, "undo_json", None) else None
+    except ValueError:
+        _note_fail(args, "--undo-json is not JSON")
+        return 2
+    import reader_status as _rs
+    eid = args.id
+    status = (args.status or "").upper()
+    if undo_in is None and status not in _rs.STATUS_FOR.values():
+        _note_fail(args, "the Reader marks an entry %s" % " or ".join(sorted(_rs.STATUS_FOR.values())))
+        return 2
+    # The clock time in the ruling is left out of the resend key: the page sends the same click
+    # again with the same id after the minute has turned, and that must still be one change.
+    close = getattr(args, "close_boxes", None) if undo_in is None else None
+    if close == "finish" and status != _rs.STATUS_FOR["done"]:
+        _note_fail(args, "only Done can close an entry with every box ticked as finished")
+        return 2
+    _what = {"cmd": "resolve", "id": eid, "status": status,
+             "ruling": re.sub(r"at \d\d:\d\d PT", "at HH:MM PT", args.ruling or ""),
+             "depends": args.depends, "undo": undo_in}
+    if close:
+        _what["close"] = close
+    stamp = _now_iso()
+    with _lock(doc):
+        _seen, _bad = _sent_check(args, doc, _what)
+        if _bad:
+            _note_fail(args, _bad)
+            return 2
+        if _seen is not None:
+            return _sent_reply(args, _seen)
+        _orig = doc.read_bytes().decode("utf-8")
+        raw = _orig.replace("\r\n", "\n").replace("\r", "\n")
+        lines = raw.splitlines()
+        pre = list(lines)
+        if undo_in is not None:
+            op = {"act": "status", "eid": eid, "undo": undo_in}
+            message = "Reader: undo marking %s on %s (the human)" % (eid, doc.name)
+        else:
+            op = {"act": "status", "eid": eid, "status": status, "ruling": args.ruling,
+                  "depends": args.depends, "stamp": stamp, "who": _rs.WHO}
+            message = "Reader: %s marked %s on %s (the human)" % (eid, status, doc.name)
+            if close:
+                op["close"], op["at"] = close, _rs.clock_hhmm()
+                message = "Reader: %s marked %s on %s (the human, %s)" % (
+                    eid, status, doc.name, "all boxes ticked at close" if close == "finish"
+                    else "override with open boxes")
+        why = apply_today(lines, op)
+        if why:
+            _open = _rs.blocking_boxes(pre, eid, status) if undo_in is None and not close \
+                else []
+            if _open and getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": why, "can_override": True,
+                                  "can_finish": status == _rs.STATUS_FOR["done"],
+                                  "open_boxes": _open}))
+                return 1
+            _note_fail(args, why)
+            return 1
+        _new = "\n".join(lines) + "\n"
+        if undo_in is None and _write_guard_refuses(doc, raw, _new, "resolve", force_open={eid}):
+            _note_fail(args, "the reason you typed was refused (see the line above); change it "
+                             "and try again")
+            return 1
+        undo_out = None if undo_in is not None else _rs.make_undo(pre, lines, eid)
+        _new_set = set(_new.split("\n"))
+        _removed = [l for l in pre if l.strip() and l not in _new_set]
+        _job = _queue_job(args, doc, message, _removed,
+                          {"op": "today", "nid": None, "today": op}, _new, pre=raw)
+        try:
+            write_doc(doc, _new)
+        except BaseException:
+            _drop_job(_job, doc)
+            raise
+        _sent = _sent_record(args, doc, _what, {
+            "ok": True, "action": "undo" if undo_in is not None else "status", "id": eid,
+            "doc": doc.name, "queued": _job.stem if _job is not None else None})
+        # Verified in the lock the write was made in, and a refused change is taken back out.
+        back = doc.read_text(encoding="utf-8")
+        got = next((e for e in parse_entries(back.split("\n"))[0] if e["id"] == eid), None)
+        want = (undo_in or {}).get("prev") if undo_in is not None else status
+        if got is None or (status_of(got["body"]) or "").upper() != want:
+            _drop_job(_job, doc)
+            _sent_drop(_sent)
+            _note_fail(args, ("%s: the change is NOT in %s after the write" % (eid, doc.name))
+                       + _undo_failed_write(doc, _orig, _new))
+            return 1
+    landed, detail = False, "not attempted"
+    if _job is not None:
+        landed, detail = None, QUEUED_DETAIL % CANONICAL_REF
+    elif not getattr(args, "no_land", False):
+        _lop = {"op": "today", "nid": None, "today": op}
+        try:
+            landed, detail = land_note(doc, message, removed=_removed, op=_lop,
+                                       chain=lambda: (_text_blob(_new), _text_blob(raw)))
+        except Exception as _ex:
+            landed, detail = False, "the lander raised %s" % type(_ex).__name__
+    _reply = {"ok": True, "action": "undo" if undo_in is not None else "status", "id": eid,
+              "doc": doc.name, "status": want, "landed": landed, "land_detail": detail,
+              "queued": _job.stem if _job is not None else None, "undo": undo_out}
+    _sent_update(_sent, _reply)
+    print(json.dumps(_reply))
+    return 0
+
+
+def cmd_resolve(args):
+    """
+    Flip an entry's Status IN PLACE. Never append a second heading.
+    """
+    _why = resolve_reader_mode_refusal(args)
+    if _why:
+        _note_fail(args, _why)
+        return 1
+    doc = resolve_doc_arg(args.doc)
+    if not doc or not doc.exists():
+        print("no such doc: %s" % doc, file=sys.stderr)
+        return 2
+    if refuse_if_not_mine(doc, "resolve", getattr(args, "not_mine", False)):
+        return 1
+    if getattr(args, "json", False):
+        return _resolve_for_reader(args, doc)
+    for _attempt in (0, 1):
+        _before_txt = doc.read_text(encoding="utf-8")
+        lines = _before_txt.splitlines()
+
+        err = apply_resolve(lines, args.id, args.status, args.ruling, args.depends, args.adopt,
+                            os.environ.get("CLAUDE_ORCH_ID", "orchestrator"), None, doc.name)
+        if err:
+            print(err, file=sys.stderr)
+            if "open box" in err and "cannot be marked" in err:
+                print(OPEN_BOX_HOW_TO_TICK, file=sys.stderr)
+            return 1
+        status = args.status.upper()
+
+        if _write_guard_refuses(doc, _before_txt, "\n".join(lines) + "\n", "resolve",
+                                force_open={args.id}):
+            return 1
+        try:
+            write_doc(doc, "\n".join(lines) + "\n", expect=_before_txt)
+            break
+        except DocPathError as _e:
+            if _attempt or "changed on disk" not in str(_e):
+                raise
+            print("           [note] %s changed on disk while resolving %s (another writer, such "
+                  "as a Reader note); re-reading it and applying the same edit once more."
+                  % (doc.name, args.id), file=sys.stderr)
+
+    after, _ = parse_entries(doc.read_text(encoding="utf-8").splitlines())
+    got = next((status_of(x["body"]) for x in after if x["id"] == args.id), None)
+    if got != status:
+        print("[FAILED] %s still reads %s in %s after the write - the edit did NOT take."
+              % (args.id, got or "no status", doc.name), file=sys.stderr)
+        print("         Nothing to trust here; inspect the entry by hand.",
+              file=sys.stderr)
+        return 1
+
+    print("[RESOLVED] %s -> %s  in %s   (verified by re-reading the file)"
+          % (args.id, status, doc.name))
+    print("           edited in place; no second heading created")
+    print()
+    print("NEXT: run `orchdoc.py plate --doc %s` so every derived view updates." % args.doc)
+    _e = next((x for x in after if x["id"] == args.id and not x.get("archived")), None)
+    _live = False
+    if _e is not None:                         # the same test E-DONEINACTIVE uses
+        _gov = _governing_section(doc.read_text(encoding="utf-8").splitlines(), _e["line"])
+        _live = is_active_section(_e["section"]) or bool(
+            _gov and _gov.split(".")[0] in ("2", "3"))
+    if status in TERMINAL_STATUS and _live:
+        print("      then `orchdoc.py archive --doc %s --commit` to move %s out of its live "
+              "section; `check` reports E-DONEINACTIVE until it moves (`commit` also runs "
+              "archive before it lands)." % (args.doc, args.id))
+    return 0
+
+
+# The emergent status vocabulary, observed across live docs. Migration READS this
+# and writes an explicit field - it never removes the marker. The emoji stays for humans;
+# the field is what a machine can check.
+EMOJI_STATUS = [
+    ("✅", "RESOLVED"), ("⭐✅", "RESOLVED"), ("🔴", "OPEN"), ("⏸️", "PAUSED"),
+    ("⏳", "DEFERRED"), ("🗄️", "ARCHIVED"), ("⛔", "OPEN"), ("🚨", "OPEN"),
+]
+WORD_STATUS = [
+    (re.compile(r"\bRESOLVED\b|\bRULED\b|\bDONE\b|\bAPPLIED\b"), "RESOLVED"),
+    (re.compile(r"\bRETRACTED\b"), "RETRACTED"),
+    (re.compile(r"\bSUPERSEDED\b"), "SUPERSEDED"),
+    (re.compile(r"\bPAUSED\b"), "PAUSED"),
+    (re.compile(r"\bDEFERRED\b|\bPARKED\b"), "DEFERRED"),
+    (re.compile(r"\bSTOPPED\b|\bBLOCKED\b"), "OPEN"),
+]
+
+
+def infer_status(title):
+    """Best-guess status from an entry's existing heading. Never destructive."""
+    for emo, st in EMOJI_STATUS:
+        if emo in title:
+            return st
+    for pat, st in WORD_STATUS:
+        if pat.search(title):
+            return st
+    return "OPEN"
+
+
+def cmd_migrate(args):
+    """
+    Bring a LEGACY doc to the point where the other commands work.
+
+    So this does the mechanical stage in one motion, and DRY-RUN IS THE DEFAULT: it adds the missing Status field, inferring the value from
+    the heading's existing emoji vocabulary, and never deletes anything.
+    """
+    doc = resolve_doc_arg(args.doc)
+    if not doc or not doc.exists():
+        print("no such doc: %s" % doc, file=sys.stderr)
+        return 2
+
+    with _lock(doc):
+        lines = doc.read_text(encoding="utf-8").splitlines()
+        entries, _ = parse_entries(lines)
+
+        dup = defaultdict(list)
+        for e in entries:
+            dup[e["id"]].append(e)
+        dups = {k: v for k, v in dup.items() if len(v) > 1}
+
+        todo = [e for e in entries
+                if status_of(e["body"]) is None
+                and not e.get("archived")
+                and (DECISION_SECTION_RE.search(e["section"])
+                     or DECISION_SECTION_RE.search(e["title"]))]
+        todo.sort(key=lambda e: e["line"], reverse=True)
+
+        planned = []
+        for e in todo:
+            st = infer_status(e["title"])
+            field = ("**Status:** %s - **Owner:** %s - **Opened:** %s - **Enriched:** NO"
+                     % (st, args.owner, args.date or "unknown"))
+            planned.append((e["line"], e["id"], st, field))
+            if not args.dry_run:
+                lines.insert(e["line"], "")
+                lines.insert(e["line"] + 1, field)
+
+        if not args.dry_run and planned:
+            write_doc(doc, "\n".join(lines) + "\n")
+
+    mode = "DRY RUN (nothing written)" if args.dry_run else "APPLIED"
+    print("orchdoc migrate - %s - %s" % (doc.name, mode))
+    print()
+    if planned:
+        print("  Status field added to %d entries (inferred from the existing markers):"
+              % len(planned))
+        for ln, eid, st, _f in sorted(planned):
+            print("    %-10s -> %-10s (was marker-only, at line %d)" % (eid, st, ln))
+    else:
+        print("  No entries missing a Status field.")
+
+    if dups:
+        print()
+        print("  ⛔ NOT touched - %d duplicate id(s). Which entry is live is a judgment"
+              % len(dups))
+        print("     about content, so this tool does not make it in another's doc:")
+        for eid, group in sorted(dups.items()):
+            print("       %-10s appears at lines %s"
+                  % (eid, ", ".join(str(g["line"]) for g in group)))
+        print("     Collapse the superseded copy under <details> with a summary saying")
+        print("     WHY it is superseded and WHERE the live entry is, then strip its id.")
+
+    if args.dry_run:
+        print()
+        print("  Re-run with --commit to write. Nothing has been changed.")
+    return 0
+
+
+def refresh_meta(doc, landing_now=False):
+    """Re-render the meta block from the commit log. True if anything changed.
+
+    ONE implementation, three callers: `scaffold` (creates it), `commit` (the write
+    chokepoint, so it cannot drift) and `refresh-meta` (what an audit runs). Three
+    hand-rolled refreshes would be three chances to disagree about what "current" means.
+    """
+    with _lock(doc):
+        _before = doc.read_text(encoding="utf-8", errors="replace")
+        new = meta_refreshed_text(doc, _before, landing_now)
+        if new is None:
+            return False
+        write_doc(doc, new, expect=_before)
+        return True
+
+
+def meta_refreshed_text(doc, text, landing_now=False):
+    """`text` with its meta block re-rendered from the commit log, or None when nothing changes.
+    """
+    lines = text.split("\n")
+    span, err = marker_span(lines, META_BEGIN_TOKEN, META_END_TOKEN, "meta")
+    if err or not span:
+        return None
+    new = lines[:span[0]] + render_meta(doc, lines, landing_now) + lines[span[1] + 1:]
+    return None if new == lines else "\n".join(new)
+
+
+def cmd_refresh_meta(args):
+    """
+    The audit is a session CHOOSING to look; `commit` is the action that lands a change.
+    Both refresh now, but only the second one holds for docs nobody audits - which is why
+    the chokepoint is the primary and this is the convenience.
+    """
+    doc = resolve_doc_arg(args.doc)
+    if doc is None:
+        return 2
+    changed = refresh_meta(doc)
+    print("orchdoc refresh-meta - %s" % doc.name)
+    print("  %s" % ("meta block refreshed from the commit log."
+                    if changed else "already current - nothing written."))
+    return 0
