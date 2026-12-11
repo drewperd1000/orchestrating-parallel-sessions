@@ -121,7 +121,11 @@ FILE_LINE_PATTERNS = (
 
 RULE_URL = "http://127.0.0.1:8787/#rule/%s"
 _RULE_LEAD = r"(?<![\w/.:#\\-])[A-Z]{2}"
+# The leading lookahead is implied by the code group; it only lets the regex reject most
+# positions on one character before it tries the four lookbehinds (a third of a 1.2 MB reply's
+# check time without it).
 RULE_CODE = re.compile(
+    r"(?=[A-Z]{2}[0-9])"
     r"(?:(?<![\w/.:#\\-])"
     r"|(?<=" + _RULE_LEAD + r"[0-9][/-])"
     r"|(?<=" + _RULE_LEAD + r"[0-9]{2}[/-])"
@@ -133,12 +137,8 @@ def rule_findings(text):
     """[(bad, replacement, offset, names)] for each distinct rule code standing bare in `text`."""
     if not text:
         return []
-    s = strip_code(text)
-    s = _blank_spans(s, [m.span() for m in MD_LINK.finditer(s)])
-    for rx in (BARE_URL, PATH_TOKEN):
-        s = _blank_spans(s, [m.span() for m in rx.finditer(s)])
-    s = _blank_emphasis(s)
-    hits = [m for m in RULE_CODE.finditer(s) if m.group("code")[:2] not in PREFIXES]
+    s = _prose(text)[2]
+    hits =[m for m in RULE_CODE.finditer(s) if m.group("code")[:2] not in PREFIXES]
     if not hits:
         return []                                # no candidate: the index is never read
     try:                                         # a broken index skips ONLY the rule check
@@ -171,7 +171,8 @@ def _blank_spans(text, spans):
         if end <= start:
             continue
         out.append(text[prev:start])
-        out.append(_NOT_NEWLINE.sub(" ", text[start:end]))
+        seg = text[start:end]
+        out.append(_NOT_NEWLINE.sub(" ", seg) if "\n" in seg else " " * len(seg))
         prev = end
     out.append(text[prev:])
     return "".join(out)
@@ -187,15 +188,49 @@ def _strip_fences(text):
     return "\n".join(" " * len(line) if fenced else line for line, fenced in _fenced_lines(text))
 
 
-def strip_code(text):
-    """The message with fenced blocks and inline code spans blanked out."""
+def _strip_code(text):
     s = _strip_fences(text)
     return _blank_spans(s, [m.span() for m in INLINE_CODE.finditer(s)])
 
 
-def _ids_in(text):
-    """[(orch or None, id, offset)] for every id-shaped token that is a real reference."""
-    t = _blank_emphasis(text)
+_MEMO = {}
+
+
+def _memo(kind, text, build):
+    hit = _MEMO.get(kind)
+    if hit is not None and (hit[0] is text or hit[0] == text):
+        return hit[1]
+    value = build(text)
+    _MEMO[kind] = (text, value)
+    return value
+
+
+def strip_code(text):
+    """The message with fenced blocks and inline code spans blanked out."""
+    return _memo("code", text, _strip_code)
+
+
+def _build_prose(text):
+    code_free = strip_code(text)
+    links = list(MD_LINK.finditer(code_free))
+    s = _blank_spans(code_free, [m.span() for m in links])
+    for rx in (BARE_URL, PATH_TOKEN):
+        s = _blank_spans(s, [m.span() for m in rx.finditer(s)])
+    return code_free, links, _blank_emphasis(s)
+
+
+def _prose(text):
+    """(code_free, links, prose) for a message: the text with code blanked, its markdown link
+    matches in that text, and the prose left once every link, bare URL and path is blanked
+    too and emphasis underscores are spaces. Every offset is the message's own."""
+    return _memo("prose", text, _build_prose)
+
+
+def _ids_in(text, blanked=False):
+    """[(orch or None, id, offset)] for every id-shaped token that is a real reference.
+
+    `blanked` says the emphasis underscores are already spaces (_prose's text)."""
+    t = text if blanked else _blank_emphasis(text)
     out, kept = [], {}                          # end offset of each kept id -> its doc
     for m in ID_IN_PROSE.finditer(t):
         start = m.start("id")
@@ -251,9 +286,9 @@ def scan(text):
                 seen.add(key)
                 file_lines.append((orch, key[1], m.group(0).strip()))
 
-    code_free = strip_code(text)
-    candidates, links = [], []
-    for m in MD_LINK.finditer(code_free):
+    code_free, link_matches, prose = _prose(text)
+    candidates = []
+    for m in link_matches:
         label, target = m.group("label"), m.group("target")
         at = m.start("label")
         rm = _reader_match(target)
@@ -270,12 +305,9 @@ def scan(text):
                 for orch, eid, off in _ids_in(label):
                     candidates.append((orch or doc, eid, why, at + off))
         # Any other target: an id-shaped label linked to an ordinary document is not a pointer
-        # at an entry. Either way the whole link is consumed so its URL is not re-read as prose.
-        links.append(m.span())
-    s = _blank_spans(code_free, links)
-    for rx in (BARE_URL, PATH_TOKEN):
-        s = _blank_spans(s, [m.span() for m in rx.finditer(s)])
-    for orch, eid, off in _ids_in(s):
+        # at an entry. Either way the whole link is consumed so its URL is not re-read as prose:
+        # _prose() blanked every link, URL and path.
+    for orch, eid, off in _ids_in(prose, blanked=True):
         candidates.append((orch, eid, "plain text", off))
     candidates.sort(key=lambda c: c[3])
     return candidates, file_lines
