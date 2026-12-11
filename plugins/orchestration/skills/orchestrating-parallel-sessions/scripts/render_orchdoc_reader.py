@@ -472,7 +472,7 @@ def build_doc_model(slug, path):
             _mine = bool(_prio.explicit_of(e["body"])[0]
                          and not _prio.explicit_of(e["body"])[1])
         except Exception:
-            _rank, _why, _mine = [9, 0, 0, eid], "", False
+            _rank, _why, _mine = [99, 0, 0, eid], "", False
         title = orchdoc.strip_decoration(e["title"])
         title = re.sub(r"^%s\s*[-:\u2013\u2014]\s*" % re.escape(eid), "", title).strip()
         _nbox = (len(orchdoc.open_boxes(e["body"]))
@@ -1989,7 +1989,9 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .tbtn[aria-pressed="true"]{background:var(--gold);border-color:var(--gold);color:#241d0c;
   font-weight:650}
 
-.app{display:grid;grid-template-columns:13.5rem 20rem 1fr;flex:1 1 auto;min-height:0}
+.app{display:grid;grid-template-columns:13.5rem 20rem 1fr;flex:1 1 0;min-height:0;
+  grid-template-rows:minmax(0,1fr)}
+
 @media(max-width:1100px){.app{grid-template-columns:11rem 17rem 1fr}}
 
 .rail{overflow-y:auto;border-right:1px solid var(--line);background:var(--panel)}
@@ -2108,9 +2110,9 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 
 
 /* --docins-h: a jump lands BELOW the sticky instruction bar, not under it (`jump()` reads this). */
+
 .entry{scroll-margin-top:calc(var(--docins-h,0rem) + 1rem);margin:0 0 2.6rem;padding:0 0 2.2rem;
-  border-bottom:1px solid var(--line2);max-width:62rem;
-  content-visibility:auto;contain-intrinsic-size:auto 1200px}
+  border-bottom:1px solid var(--line2);max-width:62rem}
 
 .entry:last-of-type{border-bottom:0;margin-bottom:1rem}
 .entry h2.et{font-size:1.06rem;margin:.2rem 0 .5rem;line-height:1.35;
@@ -2155,6 +2157,8 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .md{font-size:.9rem;line-height:1.6;color:var(--mut)}
 
 .lazy-note{font-style:italic;opacity:.75}
+
+.lazy-note .lz-open{font-style:normal}
 
 .md strong,.md b{color:var(--ink)}
 
@@ -2399,6 +2403,7 @@ a.xref code{color:var(--goldink);border-color:var(--gold)}
 
 /* filters HIDE, they never remove - see the module docstring */
 .hid{display:none !important}
+#pane>.later,#rail-entries>.later{display:none !important}
 
 .lbtn{display:flex;gap:.45rem;align-items:baseline;width:100%;text-align:left;font:inherit;
   font-size:.8rem;font-weight:700;padding:.4rem .5rem;margin:.35rem 0 .15rem;
@@ -2704,7 +2709,7 @@ body.wide .rail{display:none}
      be too - a body pinned to 100% makes the sticky bar below stop sticking one screen in,
      which is exactly where it starts being useful. */
   html,body{height:auto}
-  .app{grid-template-columns:minmax(0,1fr);height:auto;flex:none}
+  .app{grid-template-columns:minmax(0,1fr);height:auto;flex:none;grid-template-rows:none}
   .rail{border-right:0;border-bottom:1px solid var(--line);max-height:48vh}
   
   .top{position:static}
@@ -2932,8 +2937,13 @@ def render_entry_html(it, show_doc=False, xref=None):
 
 
 def is_lazy_entry(it):
-    """Whether the doc view sends this entry as its heading only."""
-    return bool(it.get("archived")) or bool(re.match(r"^\W*§\s*99\b", it.get("section") or ""))
+    """Whether the doc view sends this entry as its heading only, its text drawn when opened."""
+    if it.get("archived") or re.match(r"^\W*§\s*99\b", it.get("section") or ""):
+        return True
+    if (it.get("plate") or it.get("today") or it.get("ins_item") or it.get("todo_left")
+            or it.get("open_boxes")):
+        return False
+    return it.get("sclass") == "done" or it.get("kind") == "F"
 
 
 def render_entry_stub(it, show_doc=False):
@@ -2948,8 +2958,11 @@ def render_entry_stub(it, show_doc=False):
     if nb >= 0:
         head = head[:nb]
     head = head.replace('<article class="entry" ', '<article class="entry lazy" data-lazy="1" ', 1)
-    return (head + '<div class="md lazy-md"><p class="lazy-note">Loading the text of this '
-            "entry...</p></div></article>")
+    head = re.sub(r'<span class="hdr-acts">.*?</span>', "", head, count=1, flags=re.S)
+    return (head + '<div class="md lazy-md"><p class="lazy-note"><button type="button" '
+            'class="nbtn lz-open" data-lz-open="1" title="Draw the text and notes of this entry '
+            'here. Resolved entries, findings and &sect;99 are drawn as headings until opened, '
+            'so the page stays fast.">Show the text</button></p></div></article>')
 
 
 def lazy_plain(text):
@@ -3153,7 +3166,7 @@ def render_plate_view(index, xref=None, by_priority=False):
     body.append(render_plate_sort_bar(by_priority))
     if by_priority and total:
         items = [i for d in index for i in d["entries"] if i["plate"]]
-        items.sort(key=lambda i: tuple((i.get("prio_rank") or [9, 0, 0, i["id"]])[:3])
+        items.sort(key=lambda i: tuple((i.get("prio_rank") or [99, 0, 0, i["id"]])[:3])
                    + (i["doc"], i["id"]))
         nav.append('<div class="sec">by priority &middot; %d</div>' % len(items))
         body.append('<h2 class="grouphead">All documents, by priority <span class="cnt">'
@@ -3167,7 +3180,7 @@ def render_plate_view(index, xref=None, by_priority=False):
         items = [i for i in d["entries"] if i["plate"]]
         if not items:
             continue
-        items.sort(key=lambda i: i.get("prio_rank") or [9, 0, 0, i["id"]])
+        items.sort(key=lambda i: i.get("prio_rank") or [99, 0, 0, i["id"]])
         nav.append('<div class="sec">%s &middot; %d</div>' % (_esc(d["slug"]), len(items)))
         body.append('<h2 class="grouphead">%s <span class="cnt">&middot; %d waiting</span>'
                     "</h2>" % (_esc(d["slug"]), len(items)))
@@ -4264,6 +4277,9 @@ document.addEventListener("scroll",function(ev){
     if(was===undefined){ return; }
     var far=Math.max(2*(el.clientHeight||0),1500);
     if(Math.abs(top-was)<far||now-lastInput<1000||now-lastJump<3000){ return; }
+    
+    var own=P.own; P.own=null;
+    if(own&&own.id===el.id&&Math.abs(top-own.top)<2&&now-own.t<5000){ return; }
     lastJump=now;
     var v=view(), hit=names(now-1500,now);
     var rec={kind:"scrolljump",scroller:String(el.id||el.tagName||"").slice(0,40),
@@ -5645,10 +5661,16 @@ function lzWire(){
   var stubs=pane.querySelectorAll("article.entry[data-lazy]");
   if(!stubs.length||!window.IntersectionObserver){ if(stubs.length){ lzFill(stubs); } return; }
   LZ.obs=new IntersectionObserver(function(es){
-    var got=[]; es.forEach(function(e){ if(e.isIntersecting){ got.push(e.target); } });
+    
+    var got=[]; es.forEach(function(e){ if(e.isIntersecting&&lzHit(e.target)){ got.push(e.target); } });
     if(got.length){ lzFill(got); }
   },{root:paneScrolls()?pane:null,rootMargin:"1600px 0px 1600px 0px"});
   stubs.forEach(function(n){ LZ.obs.observe(n); });
+  
+  var dr=[];
+  try{ draftAll().forEach(function(d){ var e=pane.querySelector(obEntrySel(d.doc,d.id));
+    if(lzIs(e)){ dr.push(e); } }); }catch(e){}
+  if(dr.length){ lzFill(dr,true); }
 }
 /* Asks for the text of these stubs; `first` puts them ahead of the others (a jump). LZ.want[id]
    is set while one is queued or on its way, so it is asked for once. */
@@ -5675,7 +5697,7 @@ function lzPump(){
         ids.forEach(function(i){ LZ.tries[i]=(LZ.tries[i]||0)+1; delete LZ.want[i];
           var e=pane.querySelector(obEntrySel(slug,i)), nt=e&&e.querySelector(".lazy-note");
           if(nt&&LZ.tries[i]>=5){ nt.textContent="The text of this entry did not load. "+
-            "Scroll away and back, or reload the page, to ask again."; } });
+            "Reload the page to ask again."; } });
         var again=ids.filter(function(i){ return LZ.tries[i]<5; });
         setTimeout(function(){ if(view!==slug||LZ.gen!==gen){ return; }
           lzFill(again.map(function(i){ return pane.querySelector(obEntrySel(slug,i)); })
@@ -5759,6 +5781,27 @@ function bodyMiss(n,term){
   if(lzIs(e)){ return lzMiss(e,term); }
   return bodyHay(n).indexOf(term)<0;
 }
+
+function lzHit(e){
+  var term=(q.value||"").trim().toLowerCase();
+  return !!(term&&LZM.doc===view&&LZM.term===term&&LZM.ids&&LZM.ids[e.getAttribute("data-id")]);
+}
+/* After a filter pass: the stubs that are search hits are observed afresh, so the observer
+   reports the ones already near the screen (it reports only changes otherwise). */
+function lzRewatch(){
+  if(!LZ.obs||!LZM.ids){ return; }
+  pane.querySelectorAll("article.entry[data-lazy]:not(.hid)").forEach(function(n){
+    if(lzHit(n)){ LZ.obs.unobserve(n); LZ.obs.observe(n); } });
+}
+/* "Show the text" on a stub: its text and notes, drawn in place. */
+document.addEventListener("click",function(ev){
+  var b=ev.target.closest&&ev.target.closest("[data-lz-open]");
+  if(!b){ return; }
+  var e=b.closest("article.entry");
+  if(!lzIs(e)){ return; }
+  b.disabled=true; b.textContent="Loading the text...";
+  lzFill([e],true);
+});
 
 function todayRefresh(){
   forget(TODAY); var v=view;
@@ -5978,10 +6021,12 @@ function apply(){
   var all=scopeAll.getAttribute("aria-pressed")==="true";
   var shown=0,total=0;
   function test(n){ return applyTest(n,term,own); }
+  if(term){ drawAll(); }   
   railE.querySelectorAll(".ebtn").forEach(function(n){
     total++; var ok=test(n); n.classList.toggle("hid",!ok); if(ok){shown++;}});
   pane.querySelectorAll(".entry").forEach(function(n){
     n.classList.toggle("hid",!test(n));});
+  if(term){ lzRewatch(); }
   railE.classList.toggle("tsearching",!!term);
   railE.querySelectorAll(".tdir").forEach(function(d){
     d.classList.toggle("hid",!d.querySelector(".ebtn:not(.hid)"));});
@@ -6112,6 +6157,7 @@ function jump(dom,off){
   if(!e){return false;}
   
   if(lzIs(e)){ lzFill([e],true); }
+  drawThrough(e);   
   off=Math.max(0,off||0);
   if(!paneScrolls()){ setCol("read"); }   /* the pane is display:none in the other columns */
   nudge(drift(e,off));
@@ -6150,6 +6196,78 @@ function readPlace(){
 }
 
 var asking={}, loads=0;
+
+var DRAW={gen:0,n:0}, DRAW_FIRST=4, DRAW_MS=25, RAIL_FIRST=60, RAIL_STEP=300;
+function drawing(){ return pane.hasAttribute("data-drawing"); }
+/* Tells the scroll-jump record (PERF_JS) that the pane's next big move is the Reader's own. */
+function markOwnScroll(top){
+  if(window.__perf){ window.__perf.own={id:pane.id,top:top,t:performance.now()}; } }
+function drawDone(){ DRAW.gen++; pane.removeAttribute("data-drawing"); }
+function waiting(box){ return box.querySelector(":scope>.later"); }
+function drawLater(){
+  drawDone();
+  var k=pane.children, r=railE.children, big=k.length>60, longRail=r.length>RAIL_FIRST*2;
+  if(!big&&!longRail){ return; }
+  if(big){ for(var i=DRAW_FIRST;i<k.length;i++){ k[i].classList.add("later"); } }
+  
+  if(longRail){ for(var j=RAIL_FIRST;j<r.length;j++){ r[j].classList.add("later"); } }
+  pane.setAttribute("data-drawing","1");
+  var gen=DRAW.gen, started=false; DRAW.n=4;
+  function step(){
+    if(gen!==DRAW.gen){ return; }
+    if(document.hidden){ drawAll(); return; }
+    var t=performance.now();
+    reveal(railE,RAIL_STEP);
+    if(!drawSome(DRAW.n)){ return; }
+    void pane.scrollHeight;   
+    var ms=performance.now()-t;
+    DRAW.n=ms>DRAW_MS?Math.max(1,Math.floor(DRAW.n*DRAW_MS/ms)):ms<DRAW_MS/2?Math.min(200,DRAW.n*2):DRAW.n;
+    window.setTimeout(step,0);
+  }
+  /* the first step after the first frame, so the top of the view is on screen before it */
+  function kick(){ if(!started){ started=true; step(); } }
+  window.requestAnimationFrame(function(){ window.setTimeout(kick,0); });
+  window.setTimeout(kick,200);   /* no animation frames in a tab opened behind this one */
+}
+/* Draws the next n children of `box` still waiting; returns whether any are left. */
+function reveal(box,n){
+  var e=waiting(box);
+  while(e&&n>0){
+    e.classList.remove("later"); n--;
+    var nx=e.nextElementSibling;
+    e=(nx&&nx.classList.contains("later"))?nx:waiting(box);
+  }
+  return !!e;
+}
+/* Draws the next n children of the pane; false once nothing is left to draw anywhere. */
+function drawSome(n){
+  if(reveal(pane,n)||waiting(railE)){ return true; }
+  drawDone(); return false;
+}
+function drawAll(){
+  if(!drawing()){ return; }
+  [pane,railE].forEach(function(box){
+    box.querySelectorAll(":scope>.later").forEach(function(e){ e.classList.remove("later"); }); });
+  drawDone();
+}
+/* Draws everything above `el` and `el`, and a few after it, so it can be landed on; and the
+   whole rail, whose row for it is scrolled to. */
+function drawThrough(el){
+  if(!drawing()){ return; }
+  reveal(railE,1e9);
+  while(el&&el.parentNode!==pane){ el=el.parentNode; }
+  if(!el){ return; }
+  var e=waiting(pane);
+  if(e&&(e===el||(e.compareDocumentPosition(el)&4))){
+    while(e){ e.classList.remove("later"); if(e===el){ break; } e=e.nextElementSibling; } }
+  drawSome(16);
+}
+/* Draws until the view is tall enough to stand at scrollTop `px`. */
+function drawTo(px){
+  var n=2;
+  while(waiting(pane)&&pane.scrollHeight<px+3*Math.max(pane.clientHeight,600)){
+    drawSome(n); n=Math.min(64,n*2); }
+}
 /* Drops a view so the next load() reads it again: after a save, the request already on its way
    may hold the view from before the save, so it is dropped too, and its answer is not kept. */
 function forget(v){ delete cache[v]; delete asking[v]; }
@@ -6172,12 +6290,15 @@ function load(doc,then,restore){
   railD.querySelectorAll(".dbtn").forEach(function(b){
     b.setAttribute("aria-current",b.getAttribute("data-doc")===doc?"true":"false");});
   function paint(d){
+    var st0=pane.scrollTop;
     railE.innerHTML=d.nav; pane.innerHTML=d.body; cur=null;
+    
+    drawLater(); if(restore&&st0){ drawTo(st0); }
     revBase(doc,d);
     bodyCache={}; starPaint(railE); lzWire(); apply(); spy(); noteWire(pane); draftRestore(pane); docInsWire();
     obShowAll(); nsPaint();
     
-    if(!restore){pane.scrollTop=0;}
+    if(!restore){pane.scrollTop=0; markOwnScroll(0);}
     if(then){then();}
   }
   if(cache[doc]){paint(cache[doc]);return;}
@@ -6229,7 +6350,7 @@ function route(first){
     if(pl&&pl.doc){
       load(pl.doc,function(){
         if(pl.entry&&document.getElementById(pl.entry)){jump(pl.entry,pl.off);}
-        else if(pl.scroll){pane.scrollTop=pl.scroll;}
+        else if(pl.scroll){drawTo(pl.scroll); pane.scrollTop=pl.scroll;}
       },true);
       return;
     }
@@ -8020,6 +8141,26 @@ mount();
 """
 
 
+BOOT_PLATE_JS = r"""
+(function(){
+var plate=true;
+try{
+  var h=(location.hash||"").replace(/^#/,"").split("/")[0];
+  if(h){ plate=(h==="plate"||h==="__plate__"); }
+  else{ var pl=null;
+    try{ pl=JSON.parse(window.sessionStorage.getItem("claude-orchdoc-reader-place")||"null"); }catch(e){}
+    plate=!(pl&&pl.doc)||pl.doc==="__plate__"; }
+}catch(e){ plate=true; }
+[["rail-entries","boot-nav"],["pane","boot-body"]].forEach(function(p){
+  var el=document.getElementById(p[0]), t=document.getElementById(p[1]);
+  if(!el||!t){ return; }
+  if(plate){ el.insertBefore(t.content,t); }
+  t.parentNode.removeChild(t);
+});
+})();
+"""
+
+
 def render_page(index, boot_nav, boot_body, active="__plate__", token="", scripts=None,
                 collections=None):
     """The shell, with the cross-doc view already in it so the landing is instant.
@@ -8085,10 +8226,11 @@ def render_page(index, boot_nav, boot_body, active="__plate__", token="", script
         '<select id="owner" title="Filter by owner">'
         '<option value="">Any owner</option>%s</select></div>'
         '<div class="count" id="count"></div>'
-        '<nav class="rail-entries" id="rail-entries">%s</nav>'
+        '<nav class="rail-entries" id="rail-entries"><template id="boot-nav">%s</template></nav>'
         "</div>"
-        '<main class="pane" id="pane">%s</main>'
+        '<main class="pane" id="pane"><template id="boot-body">%s</template></main>'
         "</div>"
+        "<script>%s</script>"
         "<script>var IDX=%s;var NOTE_TOKEN=%s;</script><script>%s</script>"
         "<script>%s</script><script>%s</script>"
         "<script>%s</script><script>%s</script>"
@@ -8096,7 +8238,7 @@ def render_page(index, boot_nav, boot_body, active="__plate__", token="", script
         "</body></html>"
         % (CSS, PERF_JS + THEME_BOOT_JS + SIZE_BOOT_JS + NOTE_BOOT_JS, sizer, themer, mob,
            render_doc_rail(index, active, scripts, collections), filters, owner_options(index),
-           boot_nav, boot_body,
+           boot_nav, boot_body, BOOT_PLATE_JS,
            json.dumps(flat, ensure_ascii=False), json.dumps(token or ""),
            SCRIPTS_JS, page_js, COPY_JS, THEME_WIRE_JS, SIZE_WIRE_JS,
            NOTE_COLOR_JS + extra_js))

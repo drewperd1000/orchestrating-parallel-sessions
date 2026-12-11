@@ -41,10 +41,20 @@ VERBS_ALL = ("copy", "paste", "run", "execute", "type", "enter")
 VERBS_COPY = ("copy", "paste")
 
 URL_RE = re.compile(r"<?\b(?:https?|file)://[^\s<>()\[\]`]+[^\s<>()\[\]`.,;:!?'\"]")
-READER_URL_RE = re.compile(r"^<?https?://(?:127\.0\.0\.1|localhost):\d+/", re.I)
+#: A Reader link in either form: the local one, or the private link worker's (when its module
+#: is on disk; the worker sends a desktop to the local Reader and a phone to the phone Reader).
+try:
+    import reader_link_base as _rlb
+    _WORKER_PREFIX = _rlb.WORKER_PREFIX_RE
+except ImportError:
+    _rlb = None
+    _WORKER_PREFIX = r"(?!)"
+READER_URL_RE = re.compile(r"^<?(?:https?://(?:127\.0\.0\.1|localhost):\d+/|" + _WORKER_PREFIX + r")",
+                           re.I)
 #: A link to one OrchDoc entry on the Reader: what makes a to-do line pass.
 #: Groups: the doc and the entry id.
-ENTRY_LINK_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):8787/#(o\d+)/([A-Z]{1,3}\d+[a-z]?)\b")
+ENTRY_LINK_RE = re.compile(r"(?:https?://(?:127\.0\.0\.1|localhost):8787/#|" + _WORKER_PREFIX + r")"
+                           r"(o\d+)/([A-Z]{1,3}\d+[a-z]?)\b")
 MDLINK_RE = re.compile(r"(!?)\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]"
                        r"\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+\"[^\"]*\")?\)")
 CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
