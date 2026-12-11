@@ -355,7 +355,9 @@ def entry_hash(i):
 def entry_hash_base(i):
     import hashlib
     shown = dict((k, v) for k, v in i.items()
-                 if k != "line" and not (k == "prio_level" and v is None))
+                 if k not in ("line", "prio_rank")
+                 and not (k == "prio_level" and v is None)
+                 and not (k == "prio_why" and not i.get("plate")))
     return hashlib.sha1(json.dumps(shown, sort_keys=True, default=str)
                         .encode("utf-8")).hexdigest()[:12]
 
@@ -4397,8 +4399,23 @@ function mark(dom){
   
   var e=document.getElementById(dom);
   if(e){ var d=e.getAttribute("data-doc"), i=e.getAttribute("data-id");
-    history.replaceState(null,"","#"+d+"/"+i); spyHash=location.hash; savePlace(); }
+    hashOwe("#"+d+"/"+i); savePlace(); }
 }
+
+var HASH_OWED=null;
+function hashOwe(h){
+  spyHash=h;
+  HASH_OWED=(location.hash===h)?null:h;
+  try{ tabTitle(); }catch(x){}
+}
+function hashFlush(){
+  var h=HASH_OWED; HASH_OWED=null;
+  if(h&&h!==location.hash){ history.replaceState(null,"",h); spyHash=location.hash; }
+}
+document.addEventListener("visibilitychange",function(){ if(document.hidden){ hashFlush(); } });
+window.addEventListener("blur",hashFlush);
+window.addEventListener("pagehide",hashFlush);
+window.addEventListener("beforeunload",hashFlush);
 
 function noteWire(root){
   if(!NOTE_TOKEN){return;}
@@ -5080,12 +5097,17 @@ function entryPatch(slug,id,cb0){
   
   var called=false;
   function cb(ok,partial,h){ if(called){ return; } called=true; cb0(ok,partial,h); }
-  if(!pane.querySelector(obEntrySel(slug,id))){ cb(false); return; }
+  var was=pane.querySelector(obEntrySel(slug,id));
+  if(!was){ cb(false); return; }
+  
+  var asStub=view===slug&&lzIs(was);
   fetchWithin("/entry/"+encodeURIComponent(slug)+"/"+encodeURIComponent(id)+
-    (view===slug?"":"?show_doc=1"),{cache:"no-store"},FETCH_LOAD_MS)
+    (view===slug?(asStub?"?stub=1":""):"?show_doc=1"),{cache:"no-store"},FETCH_LOAD_MS)
   .then(PW("entryPatch.then",function(j){ try{ (function(){
     var old=pane.querySelector(obEntrySel(slug,id));
     if(!old||!j||!j.ok||!j.html){ cb(false); return; }
+    /* Filled by a click or a jump while the stub was asked for: the whole entry is drawn. */
+    if(j.stub&&!lzIs(old)){ entryPatch(slug,id,cb); return; }
     var t=document.createElement("template"); t.innerHTML=String(j.html).trim();
     var fresh=t.content.querySelector("article.entry");
     if(!fresh){ cb(false); return; }
@@ -5116,8 +5138,10 @@ function entryPatch(slug,id,cb0){
         os.insertBefore(n,at); if(os.getAttribute("data-wired")){ noteActs(n); } });
       os.classList.toggle("empty",!os.querySelector(".note"));
     } else {
+      if(lzIs(fresh)&&old.classList.contains("hid")){ fresh.classList.add("hid"); }
       old.parentNode.replaceChild(fresh,old);
       if(obs){ try{ obs.unobserve(old); obs.observe(fresh); }catch(e){} }
+      if(LZ.obs){ try{ LZ.obs.unobserve(old); if(lzIs(fresh)){ LZ.obs.observe(fresh); } }catch(e){} }
       delete bodyCache[fresh.id];
       noteWire(fresh); draftRestore(fresh);
       if(cur===fresh.id){ cur=null; mark(fresh.id); }
@@ -5133,7 +5157,8 @@ function entryInsert(slug,id,cb0){
   var cb=cb0||function(){};
   function there(){ return !!pane.querySelector(obEntrySel(slug,id)); }
   if(!slug||!id||view!==slug||there()){ cb(view===slug&&there()); return; }
-  fetchWithin("/entry/"+encodeURIComponent(slug)+"/"+encodeURIComponent(id),{cache:"no-store"},
+  
+  fetchWithin("/entry/"+encodeURIComponent(slug)+"/"+encodeURIComponent(id)+"?stub=1",{cache:"no-store"},
     FETCH_LOAD_MS).then(function(j){
     if(view!==slug||there()){ cb(view===slug); return; }
     if(!j||!j.ok||!j.html){ cb(false); return; }
@@ -5150,6 +5175,7 @@ function entryInsert(slug,id,cb0){
       if(nb){ if(pb){ pb.parentNode.insertBefore(nb,pb.nextSibling); } else { railE.appendChild(nb); } }
     }
     if(obs){ try{ obs.observe(fresh); }catch(e){} }
+    if(LZ.obs&&lzIs(fresh)){ try{ LZ.obs.observe(fresh); }catch(e){} }
     noteWire(fresh); draftRestore(fresh); apply(); obShowAll(); nsPaint();
     cb(true);
   },function(){ cb(false); });
@@ -5331,8 +5357,10 @@ function nsPaint(){
   if(NS.reload){ setTimeout(nsReload,0); }
   markPaint();
 }
-window.noteStatesApply=function(s){ if(s&&s.ok===true){ NS.last=s; revCheck(s.revs); revDrop(s.revs); }
-  nsPaint(); };
+
+window.noteStatesApply=function(s){ if(s&&s.ok===true){ NS.last=s; revDrop(s.revs);
+    if(!document.hidden){ revCheck(s.revs); } }
+  if(!document.hidden){ nsPaint(); } };
 
 var CREV={};
 function revDrop(revs){
@@ -5429,6 +5457,12 @@ function revNext(){
     REVQ=[]; REVQS={}; REVRUN=false;
     
     if(REVWALK){ REVWALK=false; apply(); obShowAll(); nsPaint(); }
+    return; }
+  
+  if(document.hidden){
+    document.addEventListener("visibilitychange",function back(){
+      if(document.hidden){ return; }
+      document.removeEventListener("visibilitychange",back); revNext(); });
     return; }
   var id=REVQ.shift(), slug=REVSLUG, went=false;
   delete REVQS[id];
@@ -6332,7 +6366,8 @@ function docOf(seg){
 }
 
 function tabTitle(){
-  var h=(location.hash||"").replace(/^#/,"");
+  
+  var h=(HASH_OWED||location.hash||"").replace(/^#/,"");
   document.title=h?h.split("/").slice(0,2).join(" ")+" · OrchDoc":"OrchDoc reader";
 }
 ["replaceState","pushState"].forEach(function(n){
@@ -6368,12 +6403,28 @@ function route(first){
   if(p.length===2){
     
     var dom0="entry-"+p[0]+"-"+p[1], pl0=(first&&isReload())?readPlace():null;
+    
+    if(pl0&&pl0.entry&&pl0.entry!==dom0&&pl0.doc===docOf(p[0])){ dom0=pl0.entry; }
     var off0=(pl0&&pl0.entry===dom0)?pl0.off:0;
-    load(docOf(p[0]),function(){ jump(dom0,off0); },true);
-  } else { load(docOf(p[0])); }
+    load(docOf(p[0]),function(){ if(!jump(dom0,off0)&&dom0!=="entry-"+p[0]+"-"+p[1]){
+      jump("entry-"+p[0]+"-"+p[1]); } },true);
+  } else {
+    var pl1=(first&&isReload())?readPlace():null;
+    if(pl1&&pl1.doc===docOf(p[0])&&pl1.entry){
+      load(docOf(p[0]),function(){ if(document.getElementById(pl1.entry)){ jump(pl1.entry,pl1.off); } },true);
+    } else { load(docOf(p[0])); }
+  }
 }
 
 document.addEventListener("click",function(ev){
+  
+  var al=HASH_OWED&&ev.target.closest&&ev.target.closest("a[href*='#']");
+  if(al&&!ev.defaultPrevented&&ev.button===0&&!ev.ctrlKey&&!ev.metaKey&&!ev.shiftKey&&!ev.altKey&&
+     al.hash===location.hash&&al.pathname===location.pathname&&al.host===location.host&&
+     (!al.target||al.target==="_self")){
+    var lp=al.hash.replace(/^#/,"").split("/");
+    if(lp.length===2&&lp[0]===view&&document.getElementById("entry-"+lp[0]+"-"+lp[1])){
+      ev.preventDefault(); jump("entry-"+lp[0]+"-"+lp[1]); return; } }
   var d=ev.target.closest&&ev.target.closest("[data-doc].dbtn");
   if(d){ var s=d.getAttribute("data-doc");
     /* Scripts get `#scripts` for the same reason the plate gets `#plate`. */
@@ -6572,6 +6623,7 @@ window.addEventListener("beforeunload",function(e){
   if(lost){ e.preventDefault(); e.returnValue=""; }
 });
 window.addEventListener("hashchange",function(ev){
+  HASH_OWED=null;   
   
   try{
     var asked=new URL(ev.newURL).hash;
@@ -9385,11 +9437,14 @@ def make_handler(reader):
                             return
                         it = ents[pos]
                         show_doc = (q.get("show_doc") or [""])[0] == "1"
-                        raw = render_entry_html(it, show_doc=show_doc, xref=XrefTargets(idx))
+                        stub = ((q.get("stub") or [""])[0] == "1" and not show_doc
+                                and is_lazy_entry(it))
+                        raw = (render_entry_stub(it) if stub else
+                               render_entry_html(it, show_doc=show_doc, xref=XrefTargets(idx)))
                         # `after`: the entry before it in its doc, so a page that does not have
                         # this entry yet (a W item just made from the instruction box) can put
                         # it, and its rail button, in place without reading the whole view.
-                        out = {"ok": True, "html": raw, "h": entry_hash(it),
+                        out = {"ok": True, "html": raw, "h": entry_hash(it), "stub": stub,
                                "after": ents[pos - 1]["id"] if pos else "",
                                "nav": render_nav_item(it, show_doc=show_doc)}
                     self._json(out)
