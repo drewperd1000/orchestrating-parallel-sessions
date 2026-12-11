@@ -208,7 +208,10 @@ here, check the Claude Code documentation page "Choose a permission mode" before
 first orchestrator; run it without `--dry-run` once the person agrees. The new document opens with a
 Purpose line that is a stub. Replace it with one sentence on what this orchestrator is for; until then
 `orchdoc.py commit` refuses with `E-STUBLEFT`. Then add one test entry in each kind the person chose, for
-example `python <scripts>/orchdoc.py add --doc o91 --kind question "How many guests?"`. Each `add` prints the
+example `python <scripts>/orchdoc.py add --doc o91 --kind question --why-owner "judgment - the guest list is
+the person's call" --recommend "forty" --if-yes "we book the large room" "How many guests?"`. A question or
+decision for the person needs all three fields: without `--why-owner` `commit` refuses with `E-NOTOWNERS`,
+without `--recommend` with `E-NOAPPROVE`, and without `--if-yes` with `E-STUBASK`. Each `add` prints the
 entry's link. Save with `python <scripts>/orchdoc.py commit --doc o91 -m "first"` (a dry run) and add
 `--commit` to push.
 
