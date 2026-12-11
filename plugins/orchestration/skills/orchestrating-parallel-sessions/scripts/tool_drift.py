@@ -72,6 +72,7 @@ TOOLS = ["orchdoc.py", "pause_cues.py", "reader_full_rewrite.py", "script_note_s
 OPTIONAL_IMPORTS = {
     "rule_registry.py": "names the workspace owner and its own rule-book files",
     "hook_mode.py": "reads this workspace's hook-modes.json; commit warns without it",
+    "reader_link_base.py": "names this workspace's own link worker; links stay local without it",
 }
 
 COMPANIONS = {"mentions.py": ["route.py", "knowledge_gate.py", "knowledge_pages.py"],

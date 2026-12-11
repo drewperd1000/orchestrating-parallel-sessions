@@ -496,7 +496,13 @@ def _reader_example(doc_name, orch, eid="D9901"):
         url = orchdoc.reader_link(doc_name, eid)
     except Exception:
         url = ""
-    return "[%s](%s)" % (eid, url or "http://127.0.0.1:8787/#%s/%s" % (orch, eid))
+    if not url:
+        try:
+            import reader_link_base
+            url = reader_link_base.entry_url(orch, eid)
+        except ImportError:
+            url = "http://127.0.0.1:8787/#%s/%s" % (orch, eid)
+    return "[%s](%s)" % (eid, url)
 
 
 DUP_HOOK = "orchdoc_stop_check_duplicate_ask"
@@ -763,7 +769,11 @@ def duplicate_ask_findings(text, own):
 def _dup_message(findings):
     lines = []
     for group, eid, state, when, sent in findings:
-        link = "http://127.0.0.1:8787/#%s/%s" % (group, eid)
+        try:
+            import reader_link_base
+            link = reader_link_base.entry_url(group, eid)
+        except ImportError:
+            link = "http://127.0.0.1:8787/#%s/%s" % (group, eid)
         if state == "open":
             lines.append("  %s %s is owned by %s and is still open: only %s asks it. Link it "
                          "without asking, or leave it out.\n    %s\n    in: %s\n"

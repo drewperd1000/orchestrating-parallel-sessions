@@ -107,10 +107,14 @@ def assembled_source(path, data=None):
             raise PartError("%s includes %s/%s.py, which cannot be read (%s)"
                             % (path.name, folder, name, type(ex).__name__))
         head = part_header(path.name, name)
-        if not raw.startswith(head):
+        crlf_head = head[:-1] + b"\r\n"
+        if raw.startswith(head):
+            moved = raw[len(head):]
+        elif raw.startswith(crlf_head):
+            moved = raw[len(crlf_head):]
+        else:
             raise PartError("%s/%s.py does not start with its header line %r"
                             % (folder, name, head.decode("utf-8").rstrip("\n")))
-        moved = raw[len(head):]
         if any(include_line_name(sub) for sub in split_lines(moved)):
             raise PartError("%s/%s.py holds an _include line of its own; a part is one level "
                             "deep" % (folder, name))

@@ -56,10 +56,37 @@ def _reader_ports():
     return "8787|%s" % port if port.isdigit() and port != "8787" else "8787"
 
 
+try:
+    import reader_link_base as _rlb
+    _WORKER_PREFIX = _rlb.WORKER_PREFIX_RE
+except ImportError:
+    _rlb = None
+    _WORKER_PREFIX = r"(?!)"
+
+
+def _entry_url(orch, eid):
+    """The link the tools print for an entry: the shared base's form, else the local form."""
+    if _rlb is not None:
+        return _rlb.entry_url(orch, eid)
+    return "http://127.0.0.1:8787/#%s/%s" % (orch, eid)
+
+
 # The Reader URL. Port 8787 is orchdoc.READER_PORT; localhost is accepted as the same place.
+# The worker form is accepted too (groups worch/wid), with an optional sub-entry segment that
+# the desktop keeps and the phone drops.
 READER_URL = re.compile(
-    r"^<?https?://(?:127\.0\.0\.1|localhost):(?:" + _reader_ports() + r")/#(?P<orch>o\d+)/(?P<id>[A-Z]{1,3}\d+[a-z]?)"
-    r"(?:\.n\d+)?/?>?$")
+    r"^<?(?:https?://(?:127\.0\.0\.1|localhost):(?:" + _reader_ports() + r")/#"
+    r"(?P<orch>o\d+)/(?P<id>[A-Z]{1,3}\d+[a-z]?)(?:\.n\d+)?"
+    r"|" + _WORKER_PREFIX + r"(?P<worch>o\d+)/(?P<wid>[A-Z]{1,3}\d+[a-z]?)(?:\.n\d+)?"
+    r"(?:/[A-Za-z0-9._~-]+)?)/?>?$")
+
+
+def _reader_match(target):
+    """(orch, id) when `target` is a Reader link to one entry, in either form, else None."""
+    m = READER_URL.match(target)
+    if not m:
+        return None
+    return (m.group("orch") or m.group("worch"), m.group("id") or m.group("wid"))
 
 LOCAL_URL = re.compile(r"^<?https?://(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#]|>?$)", re.I)
 FRAGMENT_DOC = re.compile(r"#(o\d+)/[A-Z]{1,3}\d+")
@@ -229,12 +256,13 @@ def scan(text):
     for m in MD_LINK.finditer(code_free):
         label, target = m.group("label"), m.group("target")
         at = m.start("label")
-        rm = READER_URL.match(target)
+        rm = _reader_match(target)
         if rm:
+            r_orch, r_id = rm
             for orch, eid, off in _ids_in(label):
-                if eid != rm.group("id") or (orch and orch != rm.group("orch")):
+                if eid != r_id or (orch and orch != r_orch):
                     candidates.append((orch, eid, "linked to the Reader URL of %s/%s"
-                                       % (rm.group("orch"), rm.group("id")), at + off))
+                                       % (r_orch, r_id), at + off))
         else:
             problem = _link_problem(target)
             if problem:
@@ -390,8 +418,8 @@ def findings(text, orch, workspace):
 
 
 READER_URL_ANY = re.compile(
-    r"https?://(?:127\.0\.0\.1|localhost):(?:" + _reader_ports() + r")/#(?P<orch>o\d+)/"
-    r"(?P<id>[A-Z]{1,3}\d+)(?P<suffix>[a-z]?)(?![A-Za-z0-9])")
+    r"(?:https?://(?:127\.0\.0\.1|localhost):(?:" + _reader_ports() + r")/#|" + _WORKER_PREFIX + r")"
+    r"(?P<orch>o\d+)/(?P<id>[A-Z]{1,3}\d+)(?P<suffix>[a-z]?)(?![A-Za-z0-9])")
 NOT_LANDED_ESCAPE = re.compile(r"\bnot\s+landed\s+yet\b", re.I)
 REF_TIMEOUT_S = 4
 CANONICAL_REF = "origin/main"
@@ -433,7 +461,8 @@ def _ref_ids(docs, orch, cache):
 def unlanded_findings(text, workspace):
     """[(orch, id)] for each Reader-linked entry the human cannot open: absent from the main
     checkout's doc and from origin/main's. [] when every linked entry is there, or on error."""
-    if not text or "8787" not in text and "localhost" not in text and "127.0.0.1" not in text:
+    if not text or ("8787" not in text and "localhost" not in text and "127.0.0.1" not in text
+                    and "workers.dev" not in text):
         return []
     code_free = strip_code(text)
     wanted = []
@@ -472,7 +501,7 @@ def report_unlanded(bad):
              "neither, so they exist only in a local file (your worktree), and the link opens",
              "nothing:\n"]
     for orch, eid in bad:
-        lines.append("    %s:%s -> http://127.0.0.1:8787/#%s/%s" % (orch, eid, orch, eid))
+        lines.append("    %s:%s -> %s" % (orch, eid, _entry_url(orch, eid)))
     lines.append("\nLand the doc first: python <scripts>/orchdoc.py commit --doc <oN>. If a")
     lines.append("gate refuses it, fix what the refusal names and run commit again, then confirm")
     lines.append("the id is on origin/main before pointing the human at it.")
@@ -492,7 +521,8 @@ _PATH_END_BEFORE = set(" ,.;:)!?'/\\")
 _PATH_MAX = 400
 MAX_RUNS = 300
 SCRIPT_LINK = re.compile(
-    r"^<?https?://(?:127\.0\.0\.1|localhost):8787/#scripts/p/(?P<rel>[^>\s]+?)/?>?$", re.I)
+    r"^<?(?:https?://(?:127\.0\.0\.1|localhost):8787/#|" + _WORKER_PREFIX + r")"
+    r"scripts/p/(?P<rel>[^>\s]+?)/?>?$", re.I)
 LINK_CLI = "the Scripts view in the Reader"
 
 

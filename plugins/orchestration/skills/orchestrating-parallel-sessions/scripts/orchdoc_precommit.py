@@ -579,10 +579,16 @@ def install():
 
 PREPUSH_BODY = """#!/bin/sh
 # Installed by orchdoc_precommit.py --install-prepush
-# Only exit 9 from the check refuses a push; anything else is a crash and must not stop it.
-""" + _S_LINE + """[ -f "$S/orchdoc_putback.py" ] || exit 0
-PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/orchdoc_putback.py" --pre-push
-[ $? -eq 9 ] && exit 1
+# Only exit 9 from a check refuses a push; anything else is a crash and must not stop it.
+""" + _S_LINE + """LINES=$(cat)
+if [ -f "$S/orchdoc_putback.py" ]; then
+    printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/orchdoc_putback.py" --pre-push
+    [ $? -eq 9 ] && exit 1
+fi
+if [ -f "$S/reader_speed_gate.py" ]; then
+    printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/reader_speed_gate.py" --pre-push
+    [ $? -eq 9 ] && exit 1
+fi
 exit 0
 """
 

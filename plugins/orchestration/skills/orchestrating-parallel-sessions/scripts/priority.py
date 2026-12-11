@@ -94,10 +94,13 @@ def choice_norm(text):
 
 
 def choice_of(body):
-    m = _CHOICE_LINE.search(body or "")
-    if not m or "(proposed" in m.group(1).lower():
-        return None
-    return choice_norm(m.group(1))
+    for m in _CHOICE_LINE.finditer(body or ""):
+        if "(proposed" in m.group(1).lower():
+            continue
+        c = choice_norm(m.group(1))
+        if c:
+            return c
+    return None
 
 
 def class_of(body):
@@ -166,19 +169,26 @@ def _refs(entry_id, bodies, counts):
     return counts.get(entry_id, 0)
 
 
+OWNER_TIER = {"NOW": 0, "Critical": 1, "High": 2, "Medium": 3, "Low": 7, "Hold for Review": 8,
+             "Don't do": 9}
+PROPOSED_TIER = {"Critical": 4, "High": 5}
+COMPUTED_TIER = 6
+# What a caller uses when ranking failed: after every real tier.
+FALLBACK_TIER = 99
+
+
 def rank_key(entry_id, body, sibling_bodies, today=None, counts=None):
     """A sort key. Lower sorts FIRST. Every component is explainable on its own.
     """
     mark, proposed = explicit_of(body)
-    humans = 0 if (mark and not proposed) else 5
+    humans = 0 if (mark and not proposed) else COMPUTED_TIER
     ch = choice_of(body)
     if ch:
-        humans = {"NOW": 0, "Critical": 1, "High": 2, "Low": 6, "Hold for Review": 7,
-                 "Don't do": 8}.get(ch, humans)
-    elif humans == 5:
+        humans = OWNER_TIER[ch]
+    elif humans == COMPUTED_TIER:
         pl = proposed_level(body)
         if pl:
-            humans = 3 if pl[0] == "Critical" else 4
+            humans = PROPOSED_TIER[pl[0]]
     refs = _refs(entry_id, sibling_bodies, counts)
     age = age_days(_opened(body), today) or 0
     return (humans, -refs, -age, entry_id)
