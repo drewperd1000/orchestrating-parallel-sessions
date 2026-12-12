@@ -37,6 +37,9 @@ SKILL_ROOTS = [
     pathlib.Path.home() / ".claude/plugins/marketplaces/<your-marketplace>/plugins/<your-skills-plugin>/skills",
 ]
 
+TASK_ROOT = pathlib.Path.home() / ".claude" / "scheduled-tasks"
+TASK_MAX_BYTES = 200 * 1024
+
 # Directories that never hold this workspace's knowledge. Pruned during the walk, so a
 # node_modules tree costs nothing rather than being enumerated and then discarded.
 PRUNE = {"node_modules", ".git", "dist", "build", ".next", "coverage", ".venv", "venv",
@@ -254,6 +257,15 @@ def stores():
         if root.exists():
             for p in sorted(root.glob("*/SKILL.md")):
                 add("skill", p)
+
+    troot = pathlib.Path(os.environ.get("CORPUS_TASK_ROOT") or TASK_ROOT)
+    if troot.is_dir():
+        for p in sorted(troot.glob("*/SKILL.md")):
+            try:
+                if p.stat().st_size <= TASK_MAX_BYTES:
+                    add("task", p)
+            except OSError:
+                continue
 
     for name in _nested_repos():
         r = _nested_repo_root(name)

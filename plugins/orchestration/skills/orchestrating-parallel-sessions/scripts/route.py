@@ -234,7 +234,7 @@ def tokenize(terms):
     return toks, dropped
 
 
-PROSE_CAP = {"memory": 6000, "script": 3000, "doc": 3000, "repo": 3000, "skill": 2500}
+PROSE_CAP = {"memory": 6000, "script": 3000, "doc": 3000, "repo": 3000, "skill": 2500, "task": 4000}
 # What an unknown store gets. Named so the drift check and `_read` cannot disagree about it.
 DEFAULT_CAP = 6000
 
@@ -401,6 +401,15 @@ def harvest():
             (2, _facet_aliases(t)),
         ], canonical=_canon(t), extra=_declared_extras(whole, p))
 
+    for p in by_kind.get("task", []):
+        whole = _read(p)
+        t = whole[:PROSE_CAP["task"]]
+        add("task", p, [
+            (3, p.parent.name.replace("-", " ")),
+            (2, _fm_field(t, "description")),
+            (1, t),
+        ], canonical=_canon(t))
+
     # word index per artifact: {stemmed word -> max signal weight}
     for a in arts.values():
         index_words(a)
@@ -425,7 +434,7 @@ def index_words(a):
 
 def _name_stems(a):
     p = a["path"]
-    name = p.parent.name if a.get("kind") == "skill" else p.stem
+    name = p.parent.name if a.get("kind") in ("skill", "task") else p.stem
     if name.startswith("test_"):
         return set()
     return {stem(w) for w in WORD_RE.findall(name.lower().replace("-", " ").replace("_", " "))}
