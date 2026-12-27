@@ -213,7 +213,7 @@ class _Doc:
         if self._cover is None:
             cover = [None] * (len(self.lines) + 1)
             for e in sorted(self.entries, key=lambda x: x["level"]):   # inner overwrites
-                n = len(e["body"].splitlines())
+                n = _rows(e)
                 for i in range(e["line"], min(e["line"] + n, len(self.lines) + 1)):
                     cover[i] = e
             self._cover = cover
@@ -237,6 +237,10 @@ class _Doc:
                     orphans.setdefault(head, []).append(i)
             self._orphans = orphans
         return self._orphans
+
+
+def _rows(e):
+    return e["cold_rows"] if e.get("cold") else len(e["body"].splitlines())
 
 
 def _is_live(e, od):
@@ -347,7 +351,7 @@ def check_human_line(d):
         if od.owner_is_human(e["body"]):
             continue
         lo = e["line"] + 1
-        hi = e["line"] + len(e["body"].splitlines()) - 1
+        hi = e["line"] + _rows(e) - 1
         for a, b in _units(d, lo, hi):
             if a in seen or any(d.fenced[i] or d.folded[i] for i in range(a, b + 1)):
                 continue
@@ -450,7 +454,7 @@ def check_newer_sibling(d):
         if not _is_live(e, od):
             continue
         lo = e["line"] + 1
-        hi = e["line"] + len(e["body"].splitlines()) - 1
+        hi = e["line"] + _rows(e) - 1
         cited = {}
         for a, b in _units(d, lo, hi):
             first = d.lines[a - 1]
@@ -920,7 +924,7 @@ def check_title_hides_ask(d):
                 or TITLE_ASK_RE.search(_name_title(od, e["title"])):
             continue
         lo = e["line"] + 1
-        hi = e["line"] + len(e["body"].splitlines()) - 1
+        hi = e["line"] + _rows(e) - 1
         for a, b in _units(d, lo, hi):
             if any(d.fenced[i] or d.folded[i] for i in range(a, b + 1)):
                 continue
@@ -1003,7 +1007,7 @@ def check_external_claim(d, today=None):
             out.append(_flag(e["line"], m))
             continue
         lo = e["line"] + 1
-        hi = e["line"] + len(e["body"].splitlines()) - 1
+        hi = e["line"] + _rows(e) - 1
         for a, b in _units(d, lo, hi):
             if any(d.fenced[i] or d.folded[i] for i in range(a, b + 1)):
                 continue

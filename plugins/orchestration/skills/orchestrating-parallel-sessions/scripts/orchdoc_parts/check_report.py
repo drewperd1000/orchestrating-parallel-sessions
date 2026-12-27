@@ -160,7 +160,7 @@ def noapprove_norm(body):
                                       "\n".join(rows))
 
 
-def unedited_entries(mine_txt, canon_txt, norm=None):
+def unedited_entries(mine_txt, canon_txt, norm=None, doc=None):
     """[(heading line, id)] of the entries in `mine_txt` whose body matches the canonical copy, by
     the test `split_unedited` documents (acks and Priority lines dropped, or `norm`). An
     entry not on the canonical copy, or whose id appears there twice, is never unedited.
@@ -173,12 +173,12 @@ def unedited_entries(mine_txt, canon_txt, norm=None):
                          if not PRIORITY_LINE_RE.match(ln))
 
     canon = {}
-    for e in parse_entries(canon_txt.splitlines())[0]:
+    for e in parse_entries(canon_txt.splitlines(), doc=doc)[0]:
         if e.get("id"):
             # A duplicated id is never "unedited": its copies cannot be told apart.
             canon[e["id"]] = None if e["id"] in canon else _unacked(e)
     out = []
-    for e in parse_entries(mine_txt.splitlines())[0]:
+    for e in parse_entries(mine_txt.splitlines(), doc=doc)[0]:
         if not e.get("id") or canon.get(e["id"]) is None:
             continue
         if canon[e["id"]] == _unacked(e):
@@ -210,7 +210,7 @@ def split_unedited(doc, findings, canon_txt, codes, norm=None, mine_txt=None):
     try:
         if mine_txt is None:
             mine_txt = doc.read_text(encoding="utf-8")
-        unedited_lines = {ln for ln, _id in unedited_entries(mine_txt, canon_txt, norm)}
+        unedited_lines = {ln for ln, _id in unedited_entries(mine_txt, canon_txt, norm, doc=doc)}
     except Exception:
         return findings, []
     kept, deferred = [], []
@@ -231,19 +231,27 @@ def cmd_stale_sweep(args):
         print("no OrchDocs found", file=sys.stderr)
         return 2
     total = 0
-    print("orchdoc stale-sweep - %d doc(s); E-STALEPROSE only, not blocking" % len(docs))
-    for d in docs:
-        hits = [f for f in check_doc(d) if f.code == "E-STALEPROSE"]
-        if not hits:
-            continue
-        total += len(hits)
-        print()
-        print("  %s: %d stale entr%s - owner walks and re-attests" % (
-            d.name, len(hits), "y" if len(hits) == 1 else "ies"))
-        for f in hits:
-            m = re.search(r"entry '([^']+)'", f.msg)
-            print("    %-6s line %-6s %s" % (m.group(1) if m else "?", f.line,
-                                            (f.detail or "")[:110]))
+    print("orchdoc stale-sweep - %d doc(s); E-STALEPROSE only, not blocking" % len(docs), flush=True)
+    global CHECK_ONLY
+    _prev_only = CHECK_ONLY
+    CHECK_ONLY = {"E-STALEPROSE"}
+    try:
+        for d in docs:
+            hits = [f for f in check_doc(d) if f.code == "E-STALEPROSE"]
+            if not hits:
+                print("  %s: no stale entries" % d.name, flush=True)
+                continue
+            total += len(hits)
+            print()
+            print("  %s: %d stale entr%s - owner walks and re-attests" % (
+                d.name, len(hits), "y" if len(hits) == 1 else "ies"))
+            for f in hits:
+                m = re.search(r"entry '([^']+)'", f.msg)
+                print("    %-6s line %-6s %s" % (m.group(1) if m else "?", f.line,
+                                                (f.detail or "")[:110]))
+            sys.stdout.flush()
+    finally:
+        CHECK_ONLY = _prev_only
     print()
     print("stale entries: %d" % total)
     return 0

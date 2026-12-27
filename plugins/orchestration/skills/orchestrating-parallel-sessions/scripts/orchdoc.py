@@ -1123,7 +1123,8 @@ def cited_regions(body):
 _NEWEST_COMMIT = {}
 # (ref, path) pairs the batch proved no commit on the ref ever touched: `log -1` has nothing to say.
 _NEVER_LISTED = set()
-_PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./ +@,=-]*$")
+_LOG1_MEMO = {}   # (ref, path, since) -> `log -1` output, so a repeated question is asked once
+_PLAIN_PATH_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_./ +@,=-]*$")
 
 
 def _not_before(when_iso, since_iso):
@@ -1145,7 +1146,9 @@ def prefetch_newest_commits(paths, budget=24000):
     ref = CANONICAL_REF
     _NEWEST_COMMIT.clear()      # one check's reading: `commit` re-checks after the ref has moved
     _NEVER_LISTED.clear()
-    todo = sorted({str(p).rstrip("/") for p in paths if _PLAIN_PATH_RE.match(str(p))})
+    _LOG1_MEMO.clear()
+    todo = sorted({str(p).rstrip("/") for p in paths if _PLAIN_PATH_RE.match(str(p))
+                    and not any(seg in (".", "..") for seg in str(p).split("/"))})
     batch, size = [], 0
     for p in todo + [None]:
         if p is not None and (not batch or size + len(p) + 3 <= budget):
@@ -1240,11 +1243,17 @@ def paths_changed_since(paths, since_iso, regions=None):
             continue                                         # not moved since the review
         if hit is None and (CANONICAL_REF, str(p)) in _NEVER_LISTED:
             continue                                         # no commit ever touched it
-        args = ["log", "-1", "--format=%cI%x1f%s%x1f%H"]
-        if since_iso:
-            args.append("--since=%s" % since_iso)
-        args += [CANONICAL_REF, "--", p]
-        rc, blob, _ = git(args)
+        _key = (CANONICAL_REF, str(p), since_iso or "")
+        if _key in _LOG1_MEMO:
+            rc, blob = 0, _LOG1_MEMO[_key]
+        else:
+            args = ["log", "-1", "--format=%cI%x1f%s%x1f%H"]
+            if since_iso:
+                args.append("--since=%s" % since_iso)
+            args += [CANONICAL_REF, "--", p]
+            rc, blob, _ = git(args)
+            if rc == 0:
+                _LOG1_MEMO[_key] = blob
         if rc != 0 or not blob.strip():
             continue
         parts = blob.strip().split("\x1f")
@@ -1501,15 +1510,26 @@ def _reverse_patch(new_lines, hunks):
     return out
 
 
+_BLOB_LINES = {}   # (oid, cwd) -> the blob's lines, newest 24 kept
+
+
 def _read_lines(oid, cwd=None):
     """A blob's lines by object id, or None when git cannot produce it.
     """
     if not oid or _ZERO_OID_RE.match(oid):
         return None
+    key = (oid, str(cwd))
+    hit = _BLOB_LINES.get(key)
+    if hit is not None:
+        return hit
     rc, blob, _ = git(["cat-file", "blob", oid], cwd=cwd)
     if rc != 0:
         return None
-    return blob.split("\n")
+    lines = blob.split("\n")
+    if len(_BLOB_LINES) >= 24:
+        _BLOB_LINES.pop(next(iter(_BLOB_LINES)))
+    _BLOB_LINES[key] = lines
+    return lines
 
 
 def _parse_log_records(blob):
@@ -2703,13 +2723,21 @@ def scan_structure(lines):
 _HEAD_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
 
-def parse_entries(lines):
+def parse_entries(lines, doc=None):
     """
     Return (entries, sections).
 
     entry  = dict(id, line, level, title, body, section)
     Body runs to the next heading of the same or shallower level.
     """
+    entries, sections = _parse_entries(lines)
+    if doc is not None:
+        cold_fill(entries, lines, doc)
+    return entries, sections
+
+
+def _parse_entries(lines):
+    """parse_entries without the archive fill."""
     heads = []
     # Fences and <details> folds are read by `scan_structure` - see its docstring for why
     # the parser and `archive` share one scan.
@@ -2828,7 +2856,7 @@ KIND_ORDER = [
 ]
 
 
-def build_plate_block(entries, raw_lines=None):
+def build_plate_block(entries, raw_lines=None, today=None):
     """
     Build the generated index. ONE builder, used by `plate` to write it and by `check`
     to detect a hand-edit - so the rendered block and the derivation cannot diverge.
@@ -2839,7 +2867,7 @@ def build_plate_block(entries, raw_lines=None):
         if e.get("archived") or status_of(e["body"]) not in PLATE_STATUS:
             continue
         # A §2.0 item is on the plate only on the days it is due.
-        if not today_on_plate(e):
+        if not today_on_plate(e, today):
             continue
         if not owner_is_human(e["body"]):
             held += 1
@@ -2865,10 +2893,10 @@ def build_plate_block(entries, raw_lines=None):
         _blockers = _prio.blocker_counts(_sibs)
 
         def _key(row):
-            return _prio.rank_key(row[0], row[4], _sibs, counts=_counts)
+            return _prio.rank_key(row[0], row[4], _sibs, today=today, counts=_counts)
 
         def _why(row):
-            return _prio.reason_short(row[0], row[4], _sibs, counts=_counts,
+            return _prio.reason_short(row[0], row[4], _sibs, today=today, counts=_counts,
                                       blockers=_blockers)
     except Exception:
         _key = lambda row: row[0]          # noqa: E731 - ordering is a nicety, never a gate
@@ -2998,6 +3026,12 @@ def _prose_bodies(entries, lines):
     fz = fenced_lines(lines)
     for e in entries:
         e["raw_body"] = e["body"]
+        if e.get("cold"):
+            rows = e["body"].split("\n")
+            fzc = fenced_lines(rows)
+            if fzc:
+                e["body"] = "\n".join("" if k in fzc else r for k, r in enumerate(rows))
+            continue
         if not fz:
             continue
         base = e["line"] - 1
@@ -3444,6 +3478,8 @@ def _own_span(e, starts, n):
     heading (a child entry holds its own rows) or the end of its body."""
     import bisect
     a = e["line"] - 1
+    if e.get("cold"):
+        return a, min(a + e.get("cold_rows", 1), n)
     end = a + len(e["body"].split("\n"))
     k = bisect.bisect_right(starts, a)
     nxt = starts[k] if k < len(starts) else n
@@ -5542,7 +5578,7 @@ def o1_entry_texts(doc_path):
     """{id: own text} for every entry in the triage group's doc beside `doc_path`, or {}."""
     p = Path(str(doc_path)).resolve().parent / ("ORCHESTRATOR-DECISIONS-%s.md" % triage_group())
     try:
-        lines = p.read_text(encoding="utf-8").split("\n")
+        lines = doc_full_lines(p)
     except (OSError, UnicodeDecodeError):
         return {}
     entries, _s = parse_entries(lines)
@@ -5674,11 +5710,11 @@ def owner_ask_units(entries, lines, fz=None, any_entry=False):
     return out
 
 
-def owner_ask_split(old_lines, new_lines):
-    """(new_or_edited, unchanged): the human-facing asks in `new_lines`, split by whether the
-    ref (`old_lines`) holds the same ask. `old_lines` None means git could not say: every ask
+def owner_ask_split(old_lines, new_lines, doc=None):
+    """(new_or_edited, unchanged): the human-facing asks in `new_lines`, split by whether the ref
+    (`old_lines`) holds the same ask. `old_lines` None means git could not say: every ask
     then counts as unchanged, so nothing is refused on a guess."""
-    new_entries, _s = parse_entries(new_lines)
+    new_entries, _s = parse_entries(new_lines, doc=doc)
     units = owner_ask_units(new_entries, new_lines)
     if old_lines is None:
         return [], units
@@ -5706,10 +5742,12 @@ def why_owner_remedy():
             % (why_owner_label(), "|".join(WHY_OWNER_CODES), routed))
 
 
-def owner_ask_text_findings(old_lines, new_lines, ctx=None):
+def owner_ask_text_findings(old_lines, new_lines, ctx=None, doc=None):
     """E-NOTOWNERS for each new or edited ask that fails `ask_problem`, W-NOTOWNERS for each
     unchanged one."""
-    fresh, old = owner_ask_split(old_lines, new_lines)
+    if doc is None and ctx:
+        doc = ctx.get("path") or None
+    fresh, old = owner_ask_split(old_lines, new_lines, doc=doc)
     out = []
     for code, group in (("E-NOTOWNERS", fresh), ("W-NOTOWNERS", old)):
         for u in group:
@@ -5749,10 +5787,10 @@ def owner_ask_findings(path, ref=None):
         new_lines = pathlib.Path(str(path)).read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError):
         return []
-    out = owner_ask_text_findings(_ref_old_lines(path, ref), new_lines, ask_ctx(path))
+    out = owner_ask_text_findings(_ref_old_lines(path, ref), new_lines, ask_ctx(path), doc=path)
     # W-DECIDESELF: `check` makes no model call, but it reads the verdict cache, so an ask the
     # second reader already called decide-yourself shows here too (advisory; `commit` refuses).
-    entries, _s = parse_entries(new_lines)
+    entries, _s = parse_entries(new_lines, doc=path)
     for u in owner_ask_units(entries, new_lines):
         v = cached_verdict(u["text"])
         if v and v["verdict"] == "decide-yourself" and not u["override"]:
@@ -5765,6 +5803,8 @@ def owner_ask_findings(path, ref=None):
             out.append(Finding("W-SYNCASK", u["row"], "%s: the second reader (cached) says %s"
                                % (u["eid"], sync_ask_problem(u, v)), SYNC_ASK_REMEDY))
     return out
+
+
 
 
 def ask_ctx(path):
@@ -6172,13 +6212,16 @@ def owner_ask_classify_findings(path, ref=None, say=print, text=None):
             new_lines = pathlib.Path(str(path)).read_text(encoding="utf-8").split("\n")
         except (OSError, UnicodeDecodeError):
             return []
-    return owner_ask_classify_text(_ref_old_lines(path, ref), new_lines, say, ask_ctx(path))
+    return owner_ask_classify_text(_ref_old_lines(path, ref), new_lines, say, ask_ctx(path),
+                                  doc=path)
 
 
-def owner_ask_classify_text(old_lines, new_lines, say=print, ctx=None):
+def owner_ask_classify_text(old_lines, new_lines, say=print, ctx=None, doc=None):
     """owner_ask_classify_findings on two texts' lines (the selftest drives this). `ctx` as
     ask_problem takes it."""
-    fresh, _old = owner_ask_split(old_lines, new_lines)
+    if doc is None and ctx:
+        doc = ctx.get("path") or None
+    fresh, _old = owner_ask_split(old_lines, new_lines, doc=doc)
     if not fresh:
         return []
     verdicts = classify_units(fresh)
@@ -6355,6 +6398,8 @@ def _selftest_notowners():
             and codes("", w) == [] and codes(None, q) == ["W-NOTOWNERS"])
 
 
+
+
 def _selftest_syncask():
     who = human_name().title()
     head = "## DECISIONS\n\n"
@@ -6474,7 +6519,8 @@ def _rl_statuses(entries):
     every copy is."""
     st = {}
     for e in entries:
-        st.setdefault(e["id"], set()).add(status_of(e["body"]) or "")
+        st.setdefault(e["id"], set()).add(status_of(e["body"]) or cold_heading_status(e["body"])
+                                          or "")
     return st
 
 
@@ -7521,6 +7567,7 @@ _include("restamp")
 _include("follow")
 _include("commit")
 _include("archive")
+_include("coldstore")
 _include("verify")
 _include("meta")
 _include("strike")
@@ -7882,7 +7929,7 @@ def cmd_plate(args):
     with _lock(doc):
         text = doc.read_text(encoding="utf-8")
         lines = text.splitlines()
-        entries, _ = parse_entries(lines)
+        entries, _ = parse_entries(lines, doc=doc)
         block = build_plate_block(entries, lines)
         # Count from the SAME rows the block renders. The old predicate
         # matched the pre-grouping format and silently reported "0 open"
@@ -8171,7 +8218,7 @@ def main():
     r.add_argument("--doc", required=True)
     r.add_argument("--ruling", required=True, help="what was decided, and by whom")
     r.add_argument("--status", default="RESOLVED",
-                   help="RESOLVED (default), SUPERSEDED, DEFERRED, PARKED")
+                   help="RESOLVED (default), SUPERSEDED, DEFERRED")
     r.add_argument("--depends", default=None,
                    help="what this ruling RESTS ON. Required by "
                         "E-NODEPS: a ruling with no declared edge can never go stale, "
@@ -8372,6 +8419,29 @@ def main():
     ar.set_defaults(func=cmd_archive)
     ar.add_argument("--not-mine", action="store_true",
                     help="this doc belongs to another orchestrator and they have agreed to the edit")
+    ar.add_argument("--no-cold", action="store_true",
+                    help="do not move old section-99 entries to orchdoc-archive/ this run")
+
+    cp = sub.add_parser("cold-plan",
+                        help="dry run, writes nothing: the ids `archive` would move to "
+                             "orchdoc-archive/, per doc")
+    cp.add_argument("--doc")
+    cp.add_argument("--all", action="store_true", help="every OrchDoc in the workspace")
+    cp.add_argument("--root", help="folder holding the docs (default: the workspace)")
+    cp.add_argument("--ignore-opt-in", action="store_true",
+                    help="show what would move from a doc that is not opted in yet")
+    cp.add_argument("--verbose", action="store_true", help="list the ids that stay, by reason")
+    cp.set_defaults(func=cmd_cold_plan)
+    cv = sub.add_parser("cold-verify",
+                        help="self-check after a move: bytes conserved, no new check error, "
+                             "every moved id opens with its full text in the Reader")
+    cv.add_argument("--doc", required=True)
+    cv.add_argument("--base", help="git ref or file holding the doc before the move "
+                                   "(e.g. HEAD); without it the doc is compared with its "
+                                   "archive put back")
+    cv.add_argument("--no-check", action="store_true")
+    cv.add_argument("--no-reader", action="store_true")
+    cv.set_defaults(func=cmd_cold_verify)
 
     cl = sub.add_parser("clones",
                         help="is every repo checkout current with its remote?")

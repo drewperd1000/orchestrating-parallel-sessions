@@ -291,6 +291,7 @@ def cmd_selftest(args):
                   "or a humans verdict lands" % ("OK" if good else "FAIL", want))
             continue
 
+
         if body is None and want == "E-SYNCASK":
             good = _selftest_syncask()
             ok &= good

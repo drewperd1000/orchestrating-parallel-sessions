@@ -186,7 +186,11 @@ def staged_sources():
             continue
         blob = _git(["show", ":" + rel], top)
         if blob.returncode != 0:
-            raise RuntimeError("could not read the staged copy of %s" % rel)
+            stage = _git(["ls-files", "-s", "-z", "--", rel], top)
+            if stage.returncode == 0 and stage.stdout.startswith(b"160000"):
+                continue
+            out.append((rel, None))
+            continue
         out.append((rel, blob.stdout.decode("utf-8", "replace")))
     return out
 
@@ -258,6 +262,9 @@ def main(argv=None):
 
     findings, escapes, unparsed = [], [], []
     for label, src in sources:
+        if src is None:                # staged_sources could not read this entry's staged copy
+            unparsed.append("%s: could not read the staged copy - NOT CHECKED" % label)
+            continue
         try:
             f, e = check_source(src, label)
         except SyntaxError as ex:

@@ -17,7 +17,7 @@ def check_doc(path, text_out=None):
     # text on purpose. See without_attestations().
     lines_live = without_attestations(text).splitlines()
     findings = []
-    entries, sections = parse_entries(lines)
+    entries, sections = parse_entries(lines, doc=path)
     _prose_bodies(entries, lines)
     _copy_guard_doc = path
 
@@ -335,7 +335,14 @@ def check_doc(path, text_out=None):
         for d in deps:
             dep = by_id_single.get(d)
             if dep is None:
-                if re.match(r"^[A-Z]{1,3}(\d|-)", d):
+                if re.match(r"^[A-Z]{1,3}\d{1,4}[a-z]?\.n\d{1,4}$", d):
+                    _entry = d.split(".")[0]
+                    findings.append(Finding(
+                        "E-STALEPROSE", e["line"],
+                        "Depends names a note (%s). A Depends must name an entry: use %s."
+                        % (d, _entry),
+                        "in %s's **Depends:**, replace %s with %s" % (e["id"], d, _entry)))
+                elif re.match(r"^[A-Z]{1,3}(\d|-)", d):
                     findings.append(Finding(
                         "E-STALEPROSE", e["line"],
                         "entry '%s' depends on '%s', which does not resolve to an entry"
@@ -385,6 +392,7 @@ def check_doc(path, text_out=None):
         if e.get("archived"):
             continue
         body_lines = e["body"].splitlines()[1:]
+        _cold = bool(e.get("cold"))
         for off, raw in enumerate(body_lines):
             if not re.match(r"^\s*[-*+]\s|^\s*\d+\.\s", raw):
                 continue
@@ -394,7 +402,7 @@ def check_doc(path, text_out=None):
 
             if done and not notdone and not CHECKED_BOX_RE.search(raw):
                 findings.append(Finding(
-                    "W-STRIKEDONE", e["line"] + 1 + off,
+                    "W-STRIKEDONE", e["line"] + (0 if _cold else 1 + off),
                     "a done sub-item is not a checked checkbox, so it is not greyed out",
                     "`- [x] the thing` - green tick, GREY and strike-through, all native. "
                     "Not `~~ ~~`, which strikes without greying, and not a <span>, which "
@@ -402,7 +410,7 @@ def check_doc(path, text_out=None):
 
             if done and notdone:
                 findings.append(Finding(
-                    "E-MIXEDSTATE", e["line"] + 1 + off,
+                    "E-MIXEDSTATE", e["line"] + (0 if _cold else 1 + off),
                     "one bullet asserts both '%s' and '%s', so its leading marker "
                     "cannot be true of everything under it"
                     % (done.group(0)[:18], notdone.group(0)[:18]),
@@ -1100,10 +1108,17 @@ def check_doc(path, text_out=None):
                     "every generated view silently DROPS this entry" % (e["id"], st_any),
                     "use one of: %s" % ", ".join(sorted(VALID_STATUS))))
 
-    # --- E-NOSTATUS: decision entries need a machine-readable Status ---
+    _cold = None
     for e in entries:
         if DECISION_SECTION_RE.search(e["section"]) or DECISION_SECTION_RE.search(e["title"]):
             st = status_of(e["body"])
+            if st is None and "\n" not in e["body"].strip():
+                if _cold is None:
+                    _craw, _cb, _co, _cbad = read_cold_file(path)
+                    _cold = {} if _cbad else _cb
+                _blk = _cold.get(e["id"])
+                if _blk and _blk[0] == lines[e["line"] - 1]:
+                    st = status_of("\n".join(_blk))
             if st is not None and st not in VALID_STATUS:
                 findings.append(Finding(
                     "E-BADSTATUS", e["line"],
@@ -1200,6 +1215,7 @@ def check_doc(path, text_out=None):
         except Exception as _e:
             sys.stderr.write("[orchdoc] E-NOTOWNERS could not run on %s: %s\n"
                              % (path.name, str(_e)[:160]))
+
 
     if _wants("W-PICUNTRACKED"):
         try:

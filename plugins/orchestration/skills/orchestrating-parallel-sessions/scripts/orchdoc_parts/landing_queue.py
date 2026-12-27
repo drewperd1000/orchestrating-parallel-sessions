@@ -89,6 +89,22 @@ def _jobs_for(doc):
     return out
 
 
+def _inline_land_kwargs(doc, mine_text, own_nid=None):
+    try:
+        queued = [j for _p, j, _r in _jobs_for(doc)]
+    except Exception:
+        queued = []
+    skip, avoid = set(), set()
+    for j in queued:
+        snap = j.get("snapshot") or ""
+        skip.add((j.get("op") or {}).get("nid"))
+        avoid |= set(n["nid"] for n in parse_notes(snap))
+        avoid |= set(e["id"] for e in parse_entries(snap.split("\n"))[0])
+    skip.discard(None)
+    skip.discard(own_nid)
+    return {"mine_text": mine_text, "rebuild": bool(queued), "skip": skip, "avoid": avoid}
+
+
 def _queue_job(args, doc, message, removed, op, snapshot, pre=None):
     """With `--queue-landing` (and no `--no-land`): journal one change. -> the job path, or None.
 

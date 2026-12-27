@@ -347,13 +347,14 @@ ARCHIVED_ID_RE = re.compile(r"_\(was\s+([A-Z]+\d+)\s*[-–—]\s*[A-Z]+\)_")
 _HEADING = re.compile(r"^(#{1,6})\s")
 
 
-def _pending_instructions(doc, want_ack=False):
+def _pending_instructions(doc, want_ack=False, text=None):
     """[(entry_id, nid, when, text)] for every INSTRUCTION in `doc` with no ACK.
     """
-    try:
-        text = doc.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return []
+    if text is None:
+        try:
+            text = doc.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return []
     out, eid, in_fence, arch = [], None, False, None
     for raw in text.split("\n"):
         if raw.lstrip().startswith("```"):
@@ -398,7 +399,26 @@ def _pending_both(doc, orch):
                 continue
             seen.add(item[1])
             out.append(item)
+    if out:
+        ref = _ref_text(orch)
+        if ref:
+            on_ref = set((x[1], x[3]) for x in _pending_instructions(None, True, text=ref))
+            out = [x for x in out if (x[1], x[3]) not in on_ref]
     return out
+
+
+def _ref_text(orch):
+    """The canonical ref's copy of `orch`'s OrchDoc, or "" when git cannot give it."""
+    ref = os.environ.get("ORCHDOC_REF") or "origin/main"
+    try:
+        r = subprocess.run(["git", "-C", str(PROJECTS), "cat-file", "blob",
+                            "%s:ORCHESTRATOR-DECISIONS-%s.md" % (ref, orch)],
+                           capture_output=True, timeout=20, creationflags=flags())
+        if r.returncode != 0:
+            return ""
+        return r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    except Exception:
+        return ""
 
 
 def _instruction_report(doc, orch, pending):

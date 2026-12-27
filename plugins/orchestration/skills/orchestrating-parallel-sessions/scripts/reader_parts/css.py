@@ -488,8 +488,10 @@ a.xref code{color:var(--goldink);border-color:var(--gold)}
   background:var(--bg);color:var(--mut);border-radius:999px;cursor:pointer}
 .fbtn[aria-pressed="true"]{background:var(--gold);border-color:var(--gold);color:#241d0c;
   font-weight:700}
-#owner{font:inherit;font-size:.73rem;padding:.2rem .3rem;border:1px solid var(--line);
+#prio{font:inherit;font-size:.73rem;padding:.2rem .3rem;border:1px solid var(--line);
   border-radius:6px;background:var(--bg);color:var(--mut);max-width:8.5rem}
+#prio:not(:has(option[value=""]:checked)){background:var(--gold);border-color:var(--gold);color:#241d0c;
+  font-weight:700}
 .count{padding:.3rem .5rem;font-size:.72rem;color:var(--faint);border-bottom:1px solid var(--line)}
 
 /* filters HIDE, they never remove - see the module docstring */

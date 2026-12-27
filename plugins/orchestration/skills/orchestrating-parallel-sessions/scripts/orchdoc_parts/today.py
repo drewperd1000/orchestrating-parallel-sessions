@@ -375,6 +375,25 @@ def box_tick_stamp(now=None):
                                             _box_tick_zone(now), now.strftime("%Y-%m-%d"))
 
 
+#: The words `box_tick_stamp` adds, whatever the name, time and zone.
+_BOX_TICK_STAMP_RE = re.compile(r"\s*Done by [^.\n]{1,40} at \d\d:\d\d \S+ on \d{4}-\d\d-\d\d\.\s*$")
+
+
+def box_already_ticked(lines, op):
+    """True when the to-do `op["eid"]` (live or archived) has the box `op["box"]` ticked, by
+    anyone and with any stamp or none, and has no open box with that text.
+    """
+    eid, box = op.get("eid") or "", op.get("box") or ""
+    found = False
+    for e in (x for x in parse_entries(lines)[0] if x["id"] == eid):
+        body = "\n".join(lines[e["line"] - 1:_entry_end(e)])
+        if _box_matches(todo_box_spans(body), box):
+            return False
+        ticked = [(a, b, _BOX_TICK_STAMP_RE.sub("", t)) for a, b, t in todo_box_spans(body, True)]
+        found = found or bool(_box_matches(ticked, box))
+    return found
+
+
 def apply_box_tick(lines, op):
     """Tick the one open box `op["box"]` names in the to-do `op["eid"]`, and append
     `op["stamp"]` to the box's last line. `lines` is changed in place. -> None, or why not.
@@ -479,7 +498,8 @@ def _tick_box_for_reader(args, doc):
         _lop = {"op": "today", "nid": None, "today": op}
         try:
             landed, detail = land_note(doc, message, removed=_removed, op=_lop,
-                                       chain=lambda: (_text_blob(_new), _text_blob(raw)))
+                                       chain=lambda: (_text_blob(_new), _text_blob(raw)),
+                                       **_inline_land_kwargs(doc, _new))
         except Exception as _ex:
             landed, detail = False, "the lander raised %s" % type(_ex).__name__
     _reply = {"ok": True, "action": "tick", "id": eid, "doc": doc.name, "box": box,
@@ -577,7 +597,8 @@ def apply_today(lines, op):
     copy is behind it (see `_note_onto_canonical`)."""
     act, eid = op.get("act"), op.get("eid")
     if act == "tick":
-        return apply_box_tick(lines, op)
+        why = apply_box_tick(lines, op)
+        return None if why and box_already_ticked(lines, op) else why
     if act == "add":
         have = [e for e in parse_entries(lines)[0] if e["id"] == eid]
         if have:
@@ -740,7 +761,8 @@ def cmd_today(args):
             landed, detail = land_note(doc, "Do today: %s %s on %s (%s)" % (
                 op["act"], eid, doc.name, sanitize_field(who, 40)),
                 removed=removed, op=_lop,
-                chain=lambda: (_text_blob(_new), _text_blob(raw)))
+                chain=lambda: (_text_blob(_new), _text_blob(raw)),
+                **_inline_land_kwargs(doc, _new))
         except Exception as _ex:
             landed, detail = False, "the lander raised %s" % type(_ex).__name__
         eid = _lop.get("eid_final") or eid
@@ -841,7 +863,8 @@ def cmd_instruct(args):
         try:
             landed, land_detail = land_note(
                 doc, "Instruction %s on %s (%s)" % (eid, doc.name, sanitize_field(who, 40)),
-                removed=[], op=_op, chain=lambda: (_text_blob(_new), _text_blob(raw)))
+                removed=[], op=_op, chain=lambda: (_text_blob(_new), _text_blob(raw)),
+                **_inline_land_kwargs(doc, _new, own_nid=nid))
         except Exception as _ex:
             landed, land_detail = False, "the lander raised %s" % type(_ex).__name__
         stuck = list(_op.get("stuck") or [])

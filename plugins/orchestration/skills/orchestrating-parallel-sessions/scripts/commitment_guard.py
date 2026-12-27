@@ -661,6 +661,7 @@ def install():
         if not hd.is_dir():
             continue
         (hd / "commit-msg").write_text(body, encoding="utf-8", newline="\n")
+        (hd / "commit-msg").chmod(0o755)  # git on Linux skips a hook that is not executable
         n_add += 1
         pc = hd / "pre-commit"
         if pc.exists():

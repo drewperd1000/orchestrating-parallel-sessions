@@ -42,6 +42,16 @@ CHANGED_LIMIT = 20         # ...this many times in a row, then wait like any oth
 PARK_AFTER = 2             # "content" failures in a row before a job is parked
 RESCAN_EVERY = 30.0        # look at the queue at least this often, even when nobody asks
 JOB_TIMEOUT = 900          # seconds one `land-job` may run before it is stopped
+def _env_seconds(name, default, floor=0):
+    """Seconds from the environment. Not a number, nan, inf, or below `floor`: `default`."""
+    try:
+        v = float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+    return v if floor <= v < float("inf") else default
+
+
+LOW_TRY_TIMEOUT = _env_seconds("READER_LOW_TRY_TIMEOUT", 60, floor=1)
 TEMP_MAX_AGE = 600         # seconds before a leftover temp file in the queue is removed
 DONE_KEEP = 900            # seconds a landed change stays in `status()["done"]`, for the page
 DONE_MAX = 200             # ...and at most this many of them
@@ -441,14 +451,20 @@ class LandingWorker:
             self._proc = p
             if not normal:
                 _lower_priority(p.pid)
+            limit = JOB_TIMEOUT if normal else min(JOB_TIMEOUT, LOW_TRY_TIMEOUT)
             try:
-                out, err = p.communicate(timeout=JOB_TIMEOUT)
+                out, err = p.communicate(timeout=limit)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 p.kill()
                 out, err = p.communicate()
-                why = ("the landing took longer than %d seconds and was stopped; it is tried "
-                       "again" % JOB_TIMEOUT)
+                if normal:
+                    why = ("the landing took longer than %d seconds and was stopped; it is "
+                           "tried again" % limit)
+                else:
+                    why = ("the landing, run at low priority so as not to slow the other work, "
+                           "did not finish in %d seconds; it is tried again at normal priority"
+                           % limit)
             for line in reversed((out or b"").decode("utf-8", "replace").splitlines()):
                 line = line.strip()
                 if not line.startswith("{"):
@@ -676,14 +692,6 @@ def _lower_priority(pid):
         pass
 
 
-def _env_seconds(name, default):
-    try:
-        v = float(os.environ.get(name) or default)
-    except ValueError:
-        return default
-    return v if v >= 0 else default
-
-
 def blob_id(data):
     """The git blob id of a doc's bytes, CRLF read as LF as the docs are stored. Must agree with
     `orchdoc._text_blob` (the test checks it)."""
@@ -892,6 +900,8 @@ class CopyWatch:
             elif v["state"] in ("behind", "sending"):
                 v["alert"] = bool(v["lacks"]) and (
                     held >= self.grace or (v["since"] is not None and wall - v["since"] >= self.grace))
+            elif v["state"] == "ahead":
+                v["alert"] = bool(v.get("stranded")) and not v["queued"] and held >= self.grace
             else:
                 v["alert"] = False
             res.append(v)
@@ -957,6 +967,7 @@ class CopyWatch:
             out["extra"] = len(mine - have)
         if out.get("missing") == 0:
             out["state"] = "ahead"
+            out["stranded"] = True
             return out
         if run is not None and base in blobs:
             # This Reader's saves on top of a version of main, all landed (nothing is queued),

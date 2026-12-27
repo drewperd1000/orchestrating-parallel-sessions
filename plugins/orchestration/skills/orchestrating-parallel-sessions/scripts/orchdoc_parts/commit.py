@@ -97,6 +97,66 @@ def _times_the_gates(fn):
     return _timed
 
 
+def gate0_findings(doc, canon_text, ref=None, old_lines=False, classify=True, say=print):
+    """Gate 0 of `commit`, as one function: (blocking findings, the text checked, deferred
+    E-STALEPROSE findings, other deferred findings).
+
+    `canon_text`: the doc on the canonical ref (the splits compare entries with it). `ref`: the
+    git ref the second reader reads the old asks from (default CANONICAL_REF); `old_lines`, when
+    not False, gives those lines directly instead (None: git could not say). `classify` False
+    skips the second reader; `cold-verify` keeps it on, and it runs only for asks this landing
+    adds or edits, cached by text hash, so `commit` after `cold-verify` asks the model nothing
+    new. The doc is read through `Path.read_text`, so a dry run's in-memory text is what is
+    judged."""
+    # Only the codes kept below are asked for, so `check_doc` skips the slow blocks that can emit
+    # nothing else (the same narrowing `check --codes` uses).
+    global CHECK_ONLY
+    _prev_only = CHECK_ONLY
+    CHECK_ONLY = set(BLOCKING) | set(LANDING_BLOCKING)
+    _g0_text = []
+    try:
+        _all_findings = check_doc(doc, text_out=_g0_text)
+    finally:
+        CHECK_ONLY = _prev_only
+    _g0_text = _g0_text[0] if _g0_text else None
+    findings = [f for f in _all_findings if f.code in BLOCKING or f.code in LANDING_BLOCKING]
+    if classify:
+        try:
+            if old_lines is False:
+                findings.extend(owner_ask_classify_findings(doc, ref=ref, text=_g0_text, say=say))
+            elif _g0_text is not None:
+                findings.extend(owner_ask_classify_text(old_lines, _g0_text.split("\n"), say,
+                                                       ask_ctx(doc), doc=doc))
+        except Exception as _e:
+            say("  [owner-asks] classifier could not run: %s" % str(_e)[:160])
+
+    findings, _deferred_stale = split_unedited_stale(
+        doc, findings, canon_text, mine_txt=_g0_text)
+    findings, _deferred_nobox = split_unedited(
+        doc, findings, canon_text,
+        LANDING_BLOCKING - {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"}, mine_txt=_g0_text)
+    findings, _deferred_noappr = split_unedited(
+        doc, findings, canon_text, {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"},
+        norm=noapprove_norm, mine_txt=_g0_text)
+    return findings, _g0_text, _deferred_stale, list(_deferred_nobox) + list(_deferred_noappr)
+
+
+def _message_intents(message, expect, doc_text):
+    """Gate 4's list of (what the commit message says it does, whether `doc_text` holds it).
+    """
+    subject = (message or "").splitlines()[0] if message else ""
+    intents = []
+
+    _pfx = "|".join(sorted(KIND_SECTION_NUM, key=len, reverse=True))
+    _subject = re.sub(r"\bo\d+:[A-Za-z-]*\d+", " ", subject)
+    for m in re.finditer(r"(?<![A-Z][A-Z]-)\b((?:%s)\d{1,3})\b" % _pfx, _subject):
+        intents.append(("entry " + m.group(1),
+                        _heading_names_id(doc_text, m.group(1))))
+    for exp in (expect or []):
+        intents.append(("%r" % exp[:48], exp in doc_text))
+    return intents
+
+
 @_clears_dry_run_text
 @_times_the_gates
 def cmd_commit(args):
@@ -121,6 +181,9 @@ def cmd_commit(args):
         return 1
 
     print("orchdoc commit - %s -> %s" % (doc.name, ref))
+    if args.dry_run:
+        print("  DRY RUN: --commit was not given, so this will NOT land anything (exit 0 means "
+              "the gates passed, not that the doc landed).")
     _GATES.mark("setup (fetch, meta refresh, archive, merge of notes)")
 
     # The fetch and the pin come BEFORE the meta refresh and the auto-archive below, which
@@ -167,35 +230,45 @@ def cmd_commit(args):
     print("           is coherent; half-finished edits in the file WILL be landed.")
     print()
 
+    _GATES.mark("order pre-check (E-IDORDER only)")
+    if "E-IDORDER" not in {c.strip().upper() for c in (args.override or "").split(",")}:
+        global CHECK_ONLY
+        _prev_only_pre = CHECK_ONLY
+        CHECK_ONLY = {"E-IDORDER"}
+        try:
+            _pre_order = [f for f in check_doc(doc) if f.code == "E-IDORDER"]
+        finally:
+            CHECK_ONLY = _prev_only_pre
+        if _pre_order:
+            _pre_lines = None
+            try:
+                _pre_lines = doc.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                pass
+            log_refusal(doc, _pre_order, _pre_lines)
+            print("  [REFUSE] E-IDORDER - %d out-of-order entr%s, found before gate 0 ran. "
+                  "Nothing was pushed." % (len(_pre_order), "y" if len(_pre_order) == 1 else "ies"))
+            for f in _pre_order[:8]:
+                print("           %-18s L%d %s" % (f.code, f.line, f.msg[:78]))
+            print("  NOT LANDED. Fix the order: orchdoc.py reorder --doc %s --commit, then run "
+                  "this again." % args.doc)
+            return 1
+    _GATES.mark("message pre-check (gate 4's entry ids and --expect)")
+    _pre_unmet = [n for n, ok in _message_intents(
+        args.message, args.expect, doc.read_text(encoding="utf-8", errors="replace")) if not ok]
+    if _pre_unmet:
+        for _n in _pre_unmet:
+            print("  [REFUSE] gate 4 (checked before gate 0) - %s is named in the message but is "
+                  "NOT in %s." % (_n, doc.name))
+        print("           If you meant ANOTHER orchestrator's entry, QUALIFY it: `o99:D9905`, not "
+              "`D9905`.")
+        print("  NOT LANDED. Nothing was pushed.")
+        return 1
     _GATES.mark("gate 0 (every invariant)")
-    # Only the codes kept below are asked for, so `check_doc` skips the slow blocks that can emit
-    # nothing else (the same narrowing `check --codes` uses).
-    global CHECK_ONLY
-    _prev_only = CHECK_ONLY
-    CHECK_ONLY = set(BLOCKING) | set(LANDING_BLOCKING)
-    _g0_text = []
-    try:
-        _all_findings = check_doc(doc, text_out=_g0_text)
-    finally:
-        CHECK_ONLY = _prev_only
-    _g0_text = _g0_text[0] if _g0_text else None
-    _lands_text = _g0_text
-    findings = [f for f in _all_findings if f.code in BLOCKING or f.code in LANDING_BLOCKING]
-    try:
-        findings.extend(owner_ask_classify_findings(doc, text=_g0_text))
-    except Exception as _e:
-        print("  [owner-asks] classifier could not run: %s" % str(_e)[:160])
-
     _rc_w, _canon_w, _ = git(["show", "%s:%s" % (pinned, rel)])
-    findings, _deferred_stale = split_unedited_stale(
-        doc, findings, _canon_w if _rc_w == 0 else "", mine_txt=_g0_text)
-    findings, _deferred_nobox = split_unedited(
-        doc, findings, _canon_w if _rc_w == 0 else "",
-        LANDING_BLOCKING - {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"}, mine_txt=_g0_text)
-    findings, _deferred_noappr = split_unedited(
-        doc, findings, _canon_w if _rc_w == 0 else "", {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"},
-        norm=noapprove_norm, mine_txt=_g0_text)
-    _deferred_nobox = list(_deferred_nobox) + list(_deferred_noappr)
+    findings, _g0_text, _deferred_stale, _deferred_nobox = gate0_findings(
+        doc, _canon_w if _rc_w == 0 else "")
+    _lands_text = _g0_text
     for _dc in sorted({f.code for f in _deferred_nobox}):
         _dn = [f for f in _deferred_nobox if f.code == _dc]
         print("  [note] %s on %d entr%s this landing did not edit (not blocking; "
@@ -398,7 +471,8 @@ def cmd_commit(args):
     mine_l = _authored(_mine_txt, "in the commit about to be built")
     if mine_l is None:
         return 1
-    _b1_new, _b1_changes, _b1_refusals = merge_canonical_notes(canon_txt, _mine_txt)
+    _b1_new, _b1_changes, _b1_refusals = merge_canonical_notes(canon_txt, _mine_txt,
+                                                               moved_txt=cold_text(doc))
     if _b1_refusals or _b1_changes:
         print("  [REFUSE] B1 - the copy changed while landing, and the commit about to be built")
         print("           no longer holds every note on %s. Nothing was pushed; re-run."
@@ -410,8 +484,19 @@ def cmd_commit(args):
     _joined = "\n".join(mine_l)
     lost = [l for l in canon_lines if l not in mine and l.strip() not in _joined]
     # What this gate lets the landing remove, if it passes: checked again, against the built
-    # commit's ACTUAL parent, right before every push.
+    # commit's ACTUAL parent, right before every push. Lines moved to the archive file are in it.
     _approved_removals = set(lost)
+    if lost and cold_path(doc).is_file():
+        try:
+            _cb = read_cold(cold_path(doc).read_bytes().decode("utf-8"))
+            _cold_l = set(_authored("\n".join("\n".join(b) for b in _cb[0].values()),
+                                    "in %s" % cold_rel(doc)) or ()) if not _cb[2] else set()
+        except (OSError, UnicodeDecodeError):
+            _cold_l = set()
+        _kept = [l for l in lost if l in _cold_l]
+        if _kept:
+            print("  [ok] gate 1 - %d line(s) moved to %s, unchanged" % (len(_kept), cold_rel(doc)))
+            lost = [l for l in lost if l not in _cold_l]
     if lost and (set(override_codes) & GATE_OVERRIDE_CODES):
         print("  [override] gate 1 reconciliation recorded by %s - %d reworded line(s)"
               % (actor_for(doc), len(lost)))
@@ -567,6 +652,13 @@ def cmd_commit(args):
         print("  [ok] %d picture(s) the doc embeds land with it: %s"
               % (len(_imgs), ", ".join(_imgs[:4]) + (" ..." if len(_imgs) > 4 else "")))
 
+    _cold = _cold_to_land(doc, pinned, _blob_text(_doc_blob))
+    if _cold is None:
+        return 1
+    if _cold:
+        wanted = sorted(set(wanted) | set(_cold))
+        print("  [ok] %s lands with the doc" % _cold[0])
+
     _lander = running_orchestrator() or doc_owner_id(doc)
 
     def build_on(parent):
@@ -606,6 +698,11 @@ def cmd_commit(args):
             why = git_step_error("read-tree %s into %s" % (parent[:10], idx), rc, err)
             if why:
                 return refuse("could not read the parent tree: %s" % why)
+            for w in wanted:
+                if w.startswith(COLD_DIR + "/"):
+                    why = cold_parent_problem(parent, w, (PROJECTS / w).read_bytes().decode("utf-8"))
+                    if why:
+                        return refuse(why)
             for w in wanted:
                 if w == rel:
                     blob = _doc_blob
@@ -797,17 +894,8 @@ def cmd_commit(args):
               file=sys.stderr)
         return 1
     doc_text = _committed
-    subject = (args.message or "").splitlines()[0] if args.message else ""
-    intents = []
 
-    _pfx = "|".join(sorted(KIND_SECTION_NUM, key=len, reverse=True))
-    _subject = re.sub(r"\bo\d+:[A-Za-z-]*\d+", " ", subject)
-    for m in re.finditer(r"(?<![A-Z][A-Z]-)\b((?:%s)\d{1,3})\b" % _pfx, _subject):
-        intents.append(("entry " + m.group(1),
-                        _heading_names_id(doc_text, m.group(1))))
-    for exp in (args.expect or []):
-        intents.append(("%r" % exp[:48], exp in doc_text))
-
+    intents = _message_intents(args.message, args.expect, doc_text)
     unmet = [name for name, ok in intents if not ok]
     if unmet:
         print("  [REFUSE] gate 4 - the commit says it does something THE COMMIT does not"
@@ -874,7 +962,7 @@ def cmd_commit(args):
         _r3, btxt, _ = git(["show", "%s:%s" % (c, rel)])
         if _r3 != 0:
             return "could not read %s back out of the built commit" % rel
-        _n, _ch, _rf = merge_canonical_notes(ptxt, btxt)
+        _n, _ch, _rf = merge_canonical_notes(ptxt, btxt, moved_txt=cold_text(doc))
         if _ch or _rf:
             return ("note(s) on its parent are missing or changed in it: %s"
                     % ", ".join(sorted(set([x[0] for x in _ch] + [r["nid"] for r in _rf]))))
@@ -905,6 +993,7 @@ def cmd_commit(args):
         print("  DRY RUN. Built %s on top of %s (%s), pushed nothing."
               % (commit[:10], ref, pinned[:10]))
         print("  Re-run with --commit to fast-forward push it.")
+        print("  NOT LANDED - dry run: --commit was not given, so nothing was pushed.")
         return 0
 
     branch = ref.split("/")[-1]

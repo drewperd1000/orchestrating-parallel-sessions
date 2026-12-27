@@ -12,6 +12,14 @@ reports that none exists, and a decision recorded inside it gets raised again as
   2. a `<!-- route-tags: ... -->` line in the doc      (routable by route.py)
   3. a `<!-- unindexed: <reason> -->` marker           (an honest, stated opt-out)
 
+THE MOVED FORM (`body=moved`, written by `tombstone_header(..., body_kept=False,
+original_text=...)`): the marker line ends `by=<session> body=moved -->` and the file is a
+pointer only, with no body. Allowed ONLY for a MOVE, where the same text now lives unchanged
+at the successor path: the writer refuses unless the successor exists and contains the original
+text, and --check refuses a moved stub whose successor is missing, empty or itself a tombstone.
+`body=kept` (or no body attribute) is the default form above. Every reader matches the same
+TOMBSTONE_OPEN, so the attribute is optional and old stubs still parse.
+
 What is CHECKED, because a pointer that rots is worse than none: the successor path must
 exist, and must not itself be a tombstone (no chains, no cycles).
 
@@ -62,24 +70,52 @@ INDEX = ROOT / "DEV-DOCS-INDEX.md"
 # --- the contract. Shape, not prose. Imported by anything that reads or writes a tombstone. --
 TOMBSTONE_OPEN = re.compile(
     r"<!--\s*tombstone:\s*superseded-by=(?P<path>\S+?)\s+date=(?P<date>\d{4}-\d{2}-\d{2})"
-    r"\s+by=(?P<by>\S+?)\s*-->")
+    r"\s+by=(?P<by>\S+?)(?:\s+body=(?P<body>kept|moved))?\s*-->")
 TOMBSTONE_CLOSE = "<!-- /tombstone -->"
 from mentions import ROUTE_TAGS  # noqa: E402 - ONE definition
 UNINDEXED = re.compile(r"<!--\s*unindexed:\s*(.+?)\s*-->")
 BACKPOINTER = re.compile(r"Indexed in\s*\[?DEV-DOCS-INDEX", re.I)
 
 
-def tombstone_header(superseded_by, date, by, title, why):
-    """The ONE writer of the shape, so no session hand-rolls a near-miss."""
+def _norm_ws(s):
+    return " ".join(s.split())
+
+
+def tombstone_header(superseded_by, date, by, title, why, body_kept=True, original_text=None):
+    """The ONE writer of the shape, so no session hand-rolls a near-miss.
+
+    body_kept=False writes the MOVED form (`body=moved`): a pointer-only stub for a doc whose
+    text now lives, unchanged, at `superseded_by`. It is allowed ONLY when that file exists and
+    contains `original_text` (whitespace-normalised); otherwise ValueError, because a stub whose
+    home lacks the text would destroy it.
+    """
+    if body_kept:
+        return (
+            "<!-- tombstone: superseded-by=%s date=%s by=%s -->\n"
+            "# SUPERSEDED - this document is no longer current\n\n"
+            "**Current home:** [%s](%s)\n\n"
+            "%s\n\n"
+            "%s\n\n"
+            "> The original text is kept below unchanged, on purpose: it is what makes this\n"
+            "> tombstone findable by someone searching for the old thing.\n\n"
+            "---\n" % (superseded_by, date, by, title, superseded_by, why, TOMBSTONE_CLOSE))
+    if not original_text or not original_text.strip():
+        raise ValueError("moved tombstone needs original_text to verify the new home holds it")
+    home = Path(superseded_by) if os.path.isabs(superseded_by) else (WS / superseded_by)
+    try:
+        home_text = home.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raise ValueError("moved tombstone: new home does not exist: %s" % superseded_by)
+    if _norm_ws(original_text) not in _norm_ws(home_text):
+        raise ValueError("moved tombstone: new home does not contain the original text: %s"
+                         % superseded_by)
     return (
-        "<!-- tombstone: superseded-by=%s date=%s by=%s -->\n"
-        "# SUPERSEDED - this document is no longer current\n\n"
+        "<!-- tombstone: superseded-by=%s date=%s by=%s body=moved -->\n"
+        "# MOVED - this document now lives at its current home\n\n"
         "**Current home:** [%s](%s)\n\n"
         "%s\n\n"
-        "%s\n\n"
-        "> The original text is kept below unchanged, on purpose: it is what makes this\n"
-        "> tombstone findable by someone searching for the old thing.\n\n"
-        "---\n" % (superseded_by, date, by, title, superseded_by, why, TOMBSTONE_CLOSE))
+        "This file is a pointer, not a copy. Edit the doc at its current home.\n\n"
+        "%s\n" % (superseded_by, date, by, title, superseded_by, why, TOMBSTONE_CLOSE))
 
 
 EPHEMERAL = re.compile(r"(-SEED|-PROMPT|-bootstrap|-bridge|-PREVIEW|-SKILL-DRAFT)\.md$", re.I)
@@ -160,8 +196,11 @@ def check_tombstones(paths):
             bad.append((p, "superseded-by points at a path that does not exist: %s" % target))
             continue
         try:
-            if TOMBSTONE_OPEN.search(tp.read_text(encoding="utf-8", errors="replace")):
+            tt = tp.read_text(encoding="utf-8", errors="replace")
+            if TOMBSTONE_OPEN.search(tt):
                 bad.append((p, "superseded-by points at ANOTHER tombstone: %s" % target))
+            elif m.group("body") == "moved" and not tt.strip():
+                bad.append((p, "moved tombstone: the new home is empty: %s" % target))
         except OSError:
             pass
     return bad
@@ -749,6 +788,43 @@ def selftest():
     t("the header we write is matched by the regex we read with", bool(m))
     t("...and carries the successor path", bool(m) and m.group("path") == "docs/new.md")
     t("...and is closed", TOMBSTONE_CLOSE in h)
+
+    # the MOVED form: a pointer-only stub, allowed only when the new home holds the text.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "home.md"
+        stub = Path(td) / "stub.md"
+        body = "# Tactics\n\nOpen rates and list hygiene.\n"
+        home.write_text("<!-- x -->\n" + body, encoding="utf-8")
+        hm = tombstone_header(str(home), "2026-12-16", "o99", "Home", "moved",
+                              body_kept=False, original_text=body)
+        mm = TOMBSTONE_OPEN.search(hm)
+        t("moved header is matched by the same regex and says body=moved",
+          bool(mm) and mm.group("body") == "moved" and mm.group("path") == str(home))
+        t("moved header does not claim the text is kept below", "kept below" not in hm)
+        t("default header still says body kept",
+          TOMBSTONE_OPEN.search(h).group("body") in (None, "kept") and "kept below" in h)
+        refused = False
+        try:
+            tombstone_header(str(home), "2026-12-16", "o99", "Home", "moved",
+                             body_kept=False, original_text="not in the home at all\n")
+        except ValueError:
+            refused = True
+        t("moved header is refused when the new home lacks the text", refused)
+        refused = False
+        try:
+            tombstone_header(str(home), "2026-12-16", "o99", "Home", "moved", body_kept=False)
+        except ValueError:
+            refused = True
+        t("moved header is refused with no text to verify", refused)
+        stub.write_text(hm, encoding="utf-8")
+        t("check_tombstones accepts a moved stub whose home exists", not check_tombstones([stub]))
+        home.write_text("", encoding="utf-8")
+        t("check_tombstones refuses a moved stub whose home is empty",
+          bool(check_tombstones([stub])))
+        home.unlink()
+        t("check_tombstones refuses a moved stub whose home is gone",
+          bool(check_tombstones([stub])))
 
     print("\nselftest %s" % ("PASSED" if ok else "FAILED"))
     return 0 if ok else 1

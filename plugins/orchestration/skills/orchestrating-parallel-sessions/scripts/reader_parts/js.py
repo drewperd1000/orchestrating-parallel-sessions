@@ -305,7 +305,7 @@ var railE=document.getElementById("rail-entries"),
     railD=document.getElementById("rail-docs"),
     q=document.getElementById("q"),
     scopeAll=document.getElementById("scope-all"),
-    ownerSel=document.getElementById("owner"),
+    prioSel=document.getElementById("prio"),
     countEl=document.getElementById("count");
 var filt="all";
 
@@ -935,7 +935,17 @@ function afterWrite(slug,id,forId,then){
     if(ok){ if(then){then();} return; }
     delete STALE[view]; noteReload(forId,then); });
 }
+
+function obAnswered(r,j){
+  if(!j||r.path==="/instruct-doc"||(r.path==="/today"&&(r.act==="status"||r.act==="unstatus"))){
+    return; }
+  var st=j.queued?"saved":j.landed===true?"landed":j.landed===false?"failing":"saved";
+  obShow(r,st,st==="failing"?"saved, not landed":st,
+    st==="landed"?"Committed and pushed to GitHub main.":SAVED_TITLE+(st==="failing"?
+      "Not on GitHub: "+(j.land_detail||""):"Being committed and pushed to GitHub."));
+}
 function obDone(r,j){
+  obAnswered(r,j);
   if(r.path==="/today"&&(r.act==="status"||r.act==="unstatus")){
     
     var mk=r.doc+"|"+r.id;
@@ -1034,6 +1044,19 @@ function obRefused(r,why,j){
   if(r.nid){ entryPatch(r.doc,r.id,reopen); } else { reopen(); }
 }
 
+/* The entry's row in the list takes the level of the entry just drawn: the attribute the priority
+   menu reads, and the small chip. */
+function prioRow(slug,id,nav){
+  var row=railE.querySelector('.ebtn[data-doc="'+CSS.escape(slug)+'"][data-id="'+CSS.escape(id)+'"]');
+  if(!row||!nav){ return; }
+  var t=document.createElement("template"); t.innerHTML=String(nav).trim();
+  var nw=t.content.querySelector(".ebtn"); if(!nw){ return; }
+  var lv=nw.getAttribute("data-prio");
+  if(lv===null){ row.removeAttribute("data-prio"); } else { row.setAttribute("data-prio",lv); }
+  var was=row.querySelector(".plv"), now=nw.querySelector(".plv");
+  if(was){ was.parentNode.removeChild(was); }
+  if(now){ row.insertBefore(now,row.querySelector(".pin")); }
+}
 function entryPatch(slug,id,cb0){
   
   var called=false;
@@ -1081,6 +1104,7 @@ function entryPatch(slug,id,cb0){
     } else {
       if(lzIs(fresh)&&old.classList.contains("hid")){ fresh.classList.add("hid"); }
       old.parentNode.replaceChild(fresh,old);
+      prioRow(slug,id,j.nav);
       if(obs){ try{ obs.unobserve(old); obs.observe(fresh); }catch(e){} }
       if(LZ.obs){ try{ LZ.obs.unobserve(old); if(lzIs(fresh)){ LZ.obs.observe(fresh); } }catch(e){} }
       delete bodyCache[fresh.id];
@@ -1967,16 +1991,15 @@ function markPaint(){
 
 /* ---- filters HIDE. Nothing is ever removed from the DOM. ---- */
 /* Whether one entry (or rail button) passes the filters now. */
-function applyTest(n,term,own){
+function applyTest(n,term){
   if(term===undefined){ term=(q.value||"").trim().toLowerCase(); }
-  if(own===undefined){ own=ownerSel.value; }
   {
     /* A script file is not an entry: it has no status, owner or plate, so only the search
        term applies to it. Without this, "Open" or "On your plate" hid the whole list. */
     if(n.hasAttribute("data-script")||n.hasAttribute("data-rule")){
       return !term||n.getAttribute("data-hay").indexOf(term)>=0; }
     var s=n.getAttribute("data-sclass"), p=n.getAttribute("data-plate")==="1",
-        k=n.getAttribute("data-kind"), o=n.getAttribute("data-owner");
+        k=n.getAttribute("data-kind");
     if(filt==="plate"&&!p){return false;}
     if(filt==="open"&&s!=="open"){return false;}
     if(filt==="resolved"&&s!=="done"){return false;}
@@ -1984,7 +2007,8 @@ function applyTest(n,term,own){
     if(filt==="today"&&n.getAttribute("data-today")!=="1"){return false;}
     if(filt==="starred"&&!starOn(n.getAttribute("data-doc"),n.getAttribute("data-id"))){
       return false;}
-    if(own&&o!==own){return false;}
+    if(prioSel.value&&prioSel.value.split("|").indexOf(n.getAttribute("data-prio")||"none")<0){
+      return false;}
     if(term&&n.getAttribute("data-hay").indexOf(term)<0&&bodyMiss(n,term)){
       return false;}
     return true;
@@ -1992,11 +2016,10 @@ function applyTest(n,term,own){
 }
 function apply(){
   var term=(q.value||"").trim().toLowerCase();
-  var own=ownerSel.value;
   var all=scopeAll.getAttribute("aria-pressed")==="true";
   var shown=0,total=0;
-  function test(n){ return applyTest(n,term,own); }
-  if(term){ drawAll(); }   
+  function test(n){ return applyTest(n,term); }
+  if(term||prioSel.value){ drawAll(); }   
   railE.querySelectorAll(".ebtn").forEach(function(n){
     total++; var ok=test(n); n.classList.toggle("hid",!ok); if(ok){shown++;}});
   pane.querySelectorAll(".entry").forEach(function(n){
@@ -2128,6 +2151,10 @@ function drift(e,off){
   return (e.getBoundingClientRect().top-base)-(want-(off||0));
 }
 function jump(dom,off){
+  /* A link to an entry the chosen priority level hides: the level is let go, or the link would
+     land nowhere. */
+  var hidE=document.getElementById(dom);
+  if(hidE&&prioSel.value&&hidE.classList.contains("hid")){ prioSel.value=""; apply(); }
   var e=document.getElementById(dom);
   if(!e){return false;}
   
@@ -2547,7 +2574,7 @@ document.addEventListener("click",function(ev){
     scopeAll.setAttribute("aria-pressed",on?"false":"true"); apply(); return;}
 });
 q.addEventListener("input",apply);
-ownerSel.addEventListener("change",apply);
+prioSel.addEventListener("change",apply);
 pane.addEventListener("input",function(ev){
   var t=ev.target, b=t&&t.tagName==="TEXTAREA"&&t.closest(".note-edit");
   if(b){ draftPut(b); }
@@ -2704,6 +2731,9 @@ function copyBanner(list){
     } else if(c.state==="behind"){
       rows.push(who+" is "+many(c.lacks,"change")+" behind main"+
         (c.since?", since "+when(c.since):"")+". This page shows that copy.");
+    } else if(c.state==="ahead"){
+      rows.push(who+" has "+many(c.extra,"line")+" that main does not have, and no save is "+
+        "waiting to send them. Nothing here is sending them to main.");
     } else if(c.state==="sending"){
       rows.push(who+" lacks the "+many(c.lacks,"change")+" made to it on main"+
         (c.since?" since "+when(c.since):"")+". It is brought up to date once the saves "+

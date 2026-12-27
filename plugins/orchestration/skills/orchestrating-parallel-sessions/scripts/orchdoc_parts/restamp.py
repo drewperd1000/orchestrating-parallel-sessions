@@ -603,15 +603,60 @@ def refresh_meta(doc, landing_now=False):
         return True
 
 
+PLATE_AGED_DAYS = 21
+
+
+def plate_generated_on(doc, lines):
+    """The day whose `build_plate_block` gives the doc's plate exactly, from today back
+    PLATE_AGED_DAYS days; None when no day does (a hand-edited plate, an entry changed since
+    the plate was made, or no plate).
+    """
+    span, why = plate_span(lines)
+    if why or not span:
+        return None
+    was = lines[span[0]:span[1] + 1]
+    filled = parse_entries(lines, doc=doc)[0]
+    bare = None
+    if any(e.get("cold") for e in filled):
+        bare = parse_entries(lines)[0]
+    today = _dt.date.today()
+    for back in range(PLATE_AGED_DAYS + 1):
+        day = today - _dt.timedelta(days=back)
+        for ents in (filled, bare):
+            if ents is not None and build_plate_block(ents, lines, today=day) == was:
+                return day
+    return None
+
+
+def plate_refreshed_lines(doc, lines):
+    """`lines` with a plate `plate_generated_on` recognises re-rendered for today, or None when
+    it is current, not recognised, or absent. Never touches a hand-edited plate: that stays
+    E-PLATEDRIFT's to report."""
+    span, why = plate_span(lines)
+    if why or not span:
+        return None
+    new_block = build_plate_block(parse_entries(lines, doc=doc)[0], lines)
+    if lines[span[0]:span[1] + 1] == new_block:
+        return None
+    if plate_generated_on(doc, lines) is None:
+        return None
+    return lines[:span[0]] + new_block + lines[span[1] + 1:]
+
+
 def meta_refreshed_text(doc, text, landing_now=False):
     """`text` with its meta block re-rendered from the commit log, or None when nothing changes.
     """
     lines = text.split("\n")
+    _pl = plate_refreshed_lines(doc, lines)
+    if _pl is not None:
+        lines_in, lines = lines, _pl
+    else:
+        lines_in = lines
     span, err = marker_span(lines, META_BEGIN_TOKEN, META_END_TOKEN, "meta")
     if err or not span:
-        return None
+        return None if lines == lines_in else "\n".join(lines)
     new = lines[:span[0]] + render_meta(doc, lines, landing_now) + lines[span[1] + 1:]
-    return None if new == lines else "\n".join(new)
+    return None if new == lines_in else "\n".join(new)
 
 
 def cmd_refresh_meta(args):

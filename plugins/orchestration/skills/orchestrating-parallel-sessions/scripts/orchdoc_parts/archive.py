@@ -50,9 +50,9 @@ def _section_span(lines, num=None, name=None):
 
 def _heading_id(line):
     """The entry id a heading line carries, live or archived, else None."""
-    m = ENTRY_HEAD_RE.match(line)
-    if not m and line.startswith("#"):
-        m = ARCHIVED_ID_RE.search(line)
+    m = ARCHIVED_ID_RE.search(line) if line.startswith("#") else None
+    if not m:
+        m = ENTRY_HEAD_RE.match(line)
     return m.group(1) if m else None
 
 
@@ -207,6 +207,8 @@ def _entry_end(e):
     """Index one past an entry's last line. `len(body.splitlines())` is one short when the
     body ends in a blank line - splitlines() drops the empty string after the final newline -
     and that left a blank line behind at every cut, one more on every run."""
+    if e.get("cold"):
+        return e["line"] - 1 + e.get("cold_rows", 1)
     return e["line"] - 1 + e["body"].count("\n") + 1
 
 
@@ -503,7 +505,9 @@ def cmd_archive(args):
             print("  they stay visible, which is the point: seeing where the done work sits")
             print("  is what makes the remaining decision readable.")
             print()
-        if not movers and not relocated and not dropped and not relocated4:
+        _cold_any = (not movers and not relocated and not dropped and not relocated4
+                     and cold_enabled(doc) and bool(cold_plan(doc, lines)[0]))
+        if not movers and not relocated and not dropped and not relocated4 and not _cold_any:
             if not held:
                 print("orchdoc archive - %s" % doc.name)
                 print("  no terminal-status entries are sitting in an active section.")
@@ -560,12 +564,11 @@ def cmd_archive(args):
         _old_lines = _before.splitlines()
         _pspan, _pwhy = plate_span(_old_lines)
         if not _pwhy and _pspan:
-            _was = _old_lines[_pspan[0]:_pspan[1] + 1]
-            if _was == build_plate_block(parse_entries(_old_lines)[0], _old_lines):
+            if plate_generated_on(doc, _old_lines) is not None:
                 _nspan, _nwhy = plate_span(lines)
                 if not _nwhy and _nspan:
                     lines[_nspan[0]:_nspan[1] + 1] = build_plate_block(
-                        parse_entries(lines)[0], lines)
+                        parse_entries(lines, doc=doc)[0], lines)
         # The section index at the top lists every numbered section. When this run adds
         # `§99.x Findings` an index that was current before it stays current - the same rule
         # as the plate above, and nothing else would notice the index missing a section.
@@ -575,6 +578,27 @@ def cmd_archive(args):
             _nspan, _nwhy = index_span(lines)
             if not _nwhy and _nspan:
                 lines[_nspan[0]:_nspan[1] + 1] = render_index(lines)
+
+        cold_moved, cold_held, cold_why, cold_new = [], {}, "", None
+        if cold_enabled(doc) and not getattr(args, "no_cold", False):
+            if not cold_safe_text("\n".join(lines) + "\n"):
+                cold_why = "the doc holds a carriage return or another line break; nothing moved"
+            else:
+                _craw, _cblocks, _co, _cbad = read_cold_file(doc)
+                if _cbad:
+                    cold_why = "%s: %s; nothing moved" % (cold_rel(doc), _cbad)
+                else:
+                    _cmoves, cold_held = cold_plan(
+                        doc, lines, exclude={p[0] for p in placed}
+                        | {r[0] for r in relocated} | {r[0] for r in relocated4})
+                    _nl, cold_new, cold_moved, cold_why = cold_apply(
+                        doc, lines, _cmoves, _craw, _cblocks)
+                    if cold_moved and not cold_why:
+                        lines = _nl
+                        if not args.dry_run:
+                            # The archive file first: a doc that names a block is never on disk
+                            # before the block is.
+                            cold_write(doc, cold_new, _craw)
 
         if not args.dry_run:
             write_doc(doc, "\n".join(lines) + "\n", expect=_before)
@@ -610,6 +634,16 @@ def cmd_archive(args):
             print("    " + row)
     _print_stray_left(dest_name, left)
     _print_stray_left(FINDINGS4_LABEL, left4)
+    if cold_moved or cold_why:
+        import textwrap
+        if cold_moved and not cold_why:
+            print("  %d section-99 entr%s older than %d days %s to %s (heading lines stay):"
+                  % (len(cold_moved), "y" if len(cold_moved) == 1 else "ies", COLD_AGE_DAYS,
+                     "would move" if args.dry_run else "moved", cold_rel(doc)))
+            for row in textwrap.wrap(", ".join(cold_moved), 88):
+                print("    " + row)
+        if cold_why:
+            print("  [REFUSE] %s: %s" % (cold_rel(doc), cold_why))
     if args.dry_run:
         print()
         print("  Re-run with --commit to move them. Nothing is deleted; they move.")

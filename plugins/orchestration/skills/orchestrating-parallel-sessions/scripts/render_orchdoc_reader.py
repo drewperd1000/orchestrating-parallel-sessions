@@ -450,7 +450,7 @@ def build_doc_model(slug, path):
     path = Path(path)
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
-    entries, sections = orchdoc.parse_entries(lines)
+    entries, sections = orchdoc.parse_entries(lines, doc=path)
 
     try:
         block = orchdoc.build_plate_block(entries, lines)
@@ -482,7 +482,9 @@ def build_doc_model(slug, path):
         dom = "entry-%s-%s" % (slug, eid)
         if seen[eid] > 1:
             dom += "--%d" % seen[eid]
-        md, notes = entry_body_markdown(e)
+        md, notes = entry_body_markdown(
+            dict(e, body="\n".join(lines[e["line"] - 1:orchdoc._entry_end(e)]))
+            if e.get("cold") else e)
         status = orchdoc.status_of(e["body"])
         try:
             import priority as _prio
@@ -543,9 +545,22 @@ def build_doc_model(slug, path):
     for it in items:
         it["today_tag"] = _tagged.get(it["id"], "")
 
+    _cold_file = ""
+    try:
+        _craw, _cblocks, _co, _cbad = orchdoc.read_cold_file(path)
+        if _cblocks and not _cbad:
+            _cused = set(orchdoc.cold_restore(text.split("\n"), _cblocks)[1])
+            for it in items:
+                if it["id"] in _cused:
+                    it["cold"] = True
+            _cold_file = str(orchdoc.cold_path(path)) if _cused else ""
+    except Exception:
+        _cold_file = ""
+
     return {
         "slug": slug,
         "path": str(path),
+        "cold_path": _cold_file,
         "entries": items,
         "parsed_count": len(entries),
         "plate_count": sum(1 for i in items if i["plate"]),
@@ -557,6 +572,52 @@ def build_doc_model(slug, path):
 
 
 _MODEL_CACHE = {}
+
+
+_COLD_CACHE = {}
+
+
+def _cold_entries(cold_file):
+    p = Path(cold_file)
+    try:
+        st = p.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    hit = _COLD_CACHE.get(str(p))
+    if hit and hit[0] == key:
+        return hit[1]
+    blocks, _o, why = orchdoc.read_cold(p.read_bytes().decode("utf-8"))
+    got = {}
+    if not why:
+        for eid, blk in blocks.items():
+            ents = orchdoc.parse_entries(blk)[0]
+            if ents:
+                got[eid] = ents[0]
+    _COLD_CACHE[str(p)] = (key, got)
+    return got
+
+
+def cold_item(d, it):
+    """Notes written under the heading since the move follow the archived ones.
+    """
+    if not it or not it.get("cold") or not (d or {}).get("cold_path"):
+        return it
+    e = _cold_entries(d["cold_path"]).get(it["id"])
+    if e is None:
+        return it
+    md, notes = entry_body_markdown(e)
+    status = orchdoc.status_of(e["body"]) or it.get("status")
+    return dict(it, md=md, notes=list(notes) + list(it.get("notes") or ()), status=status,
+                sclass=status_class(status), owner=orchdoc.owner_text(e["body"]) or it["owner"],
+                cold_hydrated=True)
+
+
+def reader_entry(d, eid):
+    """The entry `eid` of doc model `d` as `/entry/<doc>/<id>` draws it: with its text from the
+    archive file when it moved there. None when the doc has no such entry."""
+    it = next((i for i in (d or {}).get("entries") or () if i["id"] == eid), None)
+    return cold_item(d, it) if it is not None else None
 
 
 def build_doc_model_cached(slug, path):
@@ -588,6 +649,7 @@ def _doc_hays(d):
         return got[1]
     hays = []
     for i in d["entries"]:
+        i = cold_item(d, i)
         notes = " ".join(orchdoc.note_display(n) for n in i.get("notes") or ())
         hay = re.sub(r"\s+", " ", "%s %s %s %s" % (i["id"], i["title"], i["md"], notes))
         hays.append((hay, TEXT.norm_hay(hay)))
@@ -2108,19 +2170,20 @@ def render_entry_html(it, show_doc=False, xref=None):
 
     return (
         '<article class="entry" id="%s" data-doc="%s" data-id="%s" data-status="%s" '
-        'data-sclass="%s" data-owner="%s" data-plate="%d" data-kind="%s" '
-        'data-today="%d"%s data-hay="%s">'
+        'data-sclass="%s" data-plate="%d" data-kind="%s" '
+        'data-today="%d"%s%s data-hay="%s">'
         '<h2 class="et"><span class="eid">%s</span> <span>%s</span></h2>'
         '<div class="meta">%s</div>'
         "%s%s"
         '<div class="md">%s</div>'
         "</article>"
         % (_esc(it["dom"]), _esc(it["doc"]), _esc(it["id"]), _esc(it["status"] or ""),
-           it["sclass"], _esc(it["owner"]), 1 if it["plate"] else 0, _esc(it["kind"]),
+           it["sclass"], 1 if it["plate"] else 0, _esc(it["kind"]),
            1 if it.get("today") else 0,
            # The server's decision that this is an instruction item; the page only reads it.
            (' data-ins-item="1" data-ins-count="%d"' % it.get("ins_count", 0))
            if it.get("ins_item") else "",
+           _prio_attr(it),
            _esc((it["id"] + " " + it["title"]).lower()),
            _esc(it["id"]), title_html or "<em>(untitled)</em>",
            "".join(tags), render_today_buttons(it), render_notes_html(it, xref),
@@ -2184,6 +2247,7 @@ def _lazy_hays(d):
     for i, (hay, _lc) in zip(d["entries"], _doc_hays(d)):
         if not is_lazy_entry(i):
             continue
+        i = cold_item(d, i)
         notes = " ".join(orchdoc.note_display(n) for n in i.get("notes") or ())
         rows.append((i["id"], hay.lower(),
                      lazy_plain("%s %s %s %s" % (i["id"], i["title"], i["md"], notes))))
@@ -2198,18 +2262,31 @@ def render_nav_item(it, show_doc=False):
     done_today = bool(it.get("today") and it["today"]["done_today"])
     return (
         '<button type="button" class="ebtn%s" data-goto="%s" data-doc="%s" data-id="%s" '
-        'data-status="%s" data-sclass="%s" data-owner="%s" data-plate="%d" '
-        'data-kind="%s" data-today="%d" data-hay="%s">'
+        'data-status="%s" data-sclass="%s" data-plate="%d" '
+        'data-kind="%s" data-today="%d"%s data-hay="%s">'
         '<span class="dot %s"></span><span class="eid">%s</span>'
         '<span class="etitle">%s</span>%s</button>'
         % (" donetoday" if done_today else "",
            _esc(it["dom"]), _esc(it["doc"]), _esc(it["id"]), _esc(it["status"] or ""),
-           it["sclass"], _esc(it["owner"]), 1 if it["plate"] else 0, _esc(it["kind"]),
-           1 if it.get("today") else 0,
+           it["sclass"], 1 if it["plate"] else 0, _esc(it["kind"]),
+           1 if it.get("today") else 0, _prio_attr(it),
            _esc((it["id"] + " " + it["title"]).lower()),
            "done" if done_today else it["sclass"], _esc(lead),
            _esc(plain_title(it["title"]) if it.get("today") or it["kind"] == "N" else it["title"]),
            _nav_level(it) + ('<span class="pin">YOU</span>' if it["plate"] else "")))
+
+
+PRIO_FILTERS = (("Critical|High", "Critical/High"), ("NOW", "NOW"), ("Critical", "Critical"),
+                ("High", "High"), ("Medium", "Medium"), ("Low", "Low"),
+                ("Hold for Review", "Hold for Review"), ("Don't do", "Don't do"),
+                ("none", "No priority set"))
+
+
+def _prio_attr(it):
+    """` data-prio="High"` for an entry whose badge shows a level (the human's mark or a proposal), else
+    "". Left out rather than sent empty: most entries have no level."""
+    lv = it.get("prio_level")
+    return ' data-prio="%s"' % _esc(lv["level"]) if lv and lv.get("level") else ""
 
 
 def _nav_level(it):
@@ -2311,7 +2388,7 @@ def render_doc_view(model, xref=None, lazy=False):
                            form if is_today and has_today else ""))
         nav.append(render_nav_item(it))
         body.append(render_entry_stub(it) if lazy and is_lazy_entry(it)
-                    else render_entry_html(it, xref=xref))
+                    else render_entry_html(cold_item(model, it), xref=xref))
     return "".join(nav), "".join(body)
 
 
@@ -2571,12 +2648,6 @@ def render_doc_rail(index, active, scripts=None, collections=None):
     if collections and CVIEW is not None:
         out.append(CVIEW.rail_html(collections))
     return "".join(out)
-
-
-def owner_options(index):
-    owners = sorted({i["owner"] for d in index for i in d["entries"] if i["owner"]},
-                    key=lambda s: s.lower())
-    return "".join('<option value="%s">%s</option>' % (_esc(o), _esc(o)) for o in owners)
 
 
 
@@ -3116,8 +3187,9 @@ def render_page(index, boot_nav, boot_body, active="__plate__", token="", script
         '<aside class="rail rail-docs" id="rail-docs">%s</aside>'
         '<div class="rail rail-mid">'
         '<div class="filters">%s'
-        '<select id="owner" title="Filter by owner">'
-        '<option value="">Any owner</option>%s</select></div>'
+        '<select id="prio" title="Show one priority level. It applies to the list you are in: '
+        'every document in Everything waiting, or the one document you opened.">'
+        '<option value="">Any priority</option>%s</select></div>'
         '<div class="count" id="count"></div>'
         '<nav class="rail-entries" id="rail-entries"><template id="boot-nav">%s</template></nav>'
         "</div>"
@@ -3130,7 +3202,9 @@ def render_page(index, boot_nav, boot_body, active="__plate__", token="", script
         "<script>%s</script>"
         "</body></html>"
         % (CSS, PERF_JS + THEME_BOOT_JS + SIZE_BOOT_JS + NOTE_BOOT_JS, sizer, themer, mob,
-           render_doc_rail(index, active, scripts, collections), filters, owner_options(index),
+           render_doc_rail(index, active, scripts, collections), filters,
+           "".join('<option value="%s">%s</option>' % (_esc(v), _esc(lab))
+                   for v, lab in PRIO_FILTERS),
            boot_nav, boot_body, BOOT_PLATE_JS,
            json.dumps(flat, ensure_ascii=False), json.dumps(token or ""),
            SCRIPTS_JS, page_js, COPY_JS, THEME_WIRE_JS, SIZE_WIRE_JS,
@@ -4281,7 +4355,8 @@ def make_handler(reader):
                         stub = ((q.get("stub") or [""])[0] == "1" and not show_doc
                                 and is_lazy_entry(it))
                         raw = (render_entry_stub(it) if stub else
-                               render_entry_html(it, show_doc=show_doc, xref=XrefTargets(idx)))
+                               render_entry_html(cold_item(d, it), show_doc=show_doc,
+                                                 xref=XrefTargets(idx)))
                         # `after`: the entry before it in its doc, so a page that does not have
                         # this entry yet (a W item just made from the instruction box) can put
                         # it, and its rail button, in place without reading the whole view.
@@ -4315,7 +4390,8 @@ def make_handler(reader):
                                     missing.append(eid)
                                     continue
                                 items.append({"id": eid, "h": entry_hash(it),
-                                              "html": render_entry_html(it, xref=xref)})
+                                              "html": render_entry_html(cold_item(d, it),
+                                                                        xref=xref)})
                             out = {"ok": True, "items": items, "missing": missing}
                     self._json(out)
                     return

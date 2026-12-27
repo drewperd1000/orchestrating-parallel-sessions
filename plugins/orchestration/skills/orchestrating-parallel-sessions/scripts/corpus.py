@@ -180,8 +180,6 @@ def _nested_repo_root(name):
 _PRUNED = []
 
 
-# Working directories this workspace names by hand. The public copy names none: its user lists
-# their own with `orchdoc_config.py set doc_folders a,b`, read by _configured_doc_folders().
 WORKING_DIRS = ()
 
 

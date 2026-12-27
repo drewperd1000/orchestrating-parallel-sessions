@@ -864,7 +864,7 @@ def cmd_fixtures(args):
             return 2
         fx.append({"query": args.add, "must_hit": args.must_hit,
                    "added": dt.date.today().isoformat()})
-        FIXTURES.write_text(json.dumps(fx, indent=2), encoding="utf-8")
+        FIXTURES.write_bytes((json.dumps(fx, indent=2) + "\n").encode("utf-8"))
         print("  fixture added (%d total)." % len(fx))
         return 0
     if not fx:

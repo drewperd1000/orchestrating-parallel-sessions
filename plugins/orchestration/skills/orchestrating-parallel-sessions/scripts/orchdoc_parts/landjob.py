@@ -12,9 +12,11 @@ def cmd_land_job(args):
         return 0
 
     qdir = reader_landing_dir()
+    kept = False
     try:
         path = Path(args.job).resolve()
-        inside = path.parent == qdir.resolve()
+        kept = path.parent == reader_failed_dir().resolve()
+        inside = kept or path.parent == qdir.resolve()
     except OSError:
         inside = False
     if not inside or not JOB_NAME_RE.match(path.name):
@@ -200,7 +202,8 @@ def cmd_land_job(args):
                                    mine_text=snapshot, before_push=before_push, avoid=avoid,
                                    skip=skip, refresh_if=lambda: state["snapshot"],
                                    rebuild=rebuild, chain=chain,
-                                   caller=job.get("caller") or READER_CALLER_UNKNOWN)
+                                   caller=job.get("caller") or READER_CALLER_UNKNOWN,
+                                   stale_check=False)
         fail = None if landed else (op.get("fail") or "transient")
     except SystemExit as ex:                          # `_lock` gives up with SystemExit
         landed, fail = False, "transient"
@@ -230,7 +233,8 @@ def cmd_land_job(args):
             rec = dict(job, failed={"at": _now_iso(), "why": detail, "entry": term.get("entry"),
                                     "change": term.get("change")})
             _job_write(reader_failed_dir() / path.name, rec)
-            _job_unlink(path)
+            if not kept:         # a kept job IS that file: it stays
+                _job_unlink(path)
         except OSError as ex:
             return out(fail="content", land_detail="%s (its queue entry could not be moved to "
                                                    "%s: %s)" % (detail, READER_FAILED_REL,

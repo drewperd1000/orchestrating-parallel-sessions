@@ -355,11 +355,15 @@ def agent_finished(rec):
 
 
 def running_agent_lanes(folder, now=None, max_age=AGENT_MAX_AGE):
-    """{lane_id} of the Agent-tool subagents of the session in `folder` that are still running.
+    """{lane_id} of the subagents of the session in `folder` that are still running: those the
+    Agent tool started, whose files are in <folder>/subagents/, and those inside the session's
+    Workflow-tool runs, whose files are in <folder>/subagents/workflows/<run id>/ or in any
+    folder below that.
 
-    A subagent counts when its meta file's description, or failing that the first line of its
-    prompt, names a lane id; its transcript does not show it finished (agent_finished); and its
-    transcript was written in the last `max_age` seconds. Sublanes keep their dotted id.
+    The same rules hold in every one of those folders. A subagent counts when its meta file's
+    description, or failing that the first line of its prompt, names a lane id; its transcript
+    does not show it finished (agent_finished); and its transcript, or its meta file when it has
+    no transcript yet, was written in the last `max_age` seconds. Sublanes keep their dotted id.
     """
     now = time.time() if now is None else now
     sub = os.path.join(str(folder), "subagents")
@@ -369,11 +373,63 @@ def running_agent_lanes(folder, now=None, max_age=AGENT_MAX_AGE):
         return set()
     except OSError as e:
         raise ScanError("could not list %s: %s" % (sub, e))
+    lanes = _running_among(sub, names, now, max_age)
+    root = os.path.join(sub, "workflows")
+    runs = {}                          # run id -> its finished agents, or None when the run is over
+    for here, _folders, files in os.walk(root, onerror=_unlisted):
+        rel = os.path.relpath(here, root)
+        run = None if rel == "." else rel.split(os.sep)[0]
+        if run not in runs:
+            runs[run] = set() if run is None else _finished_in_run(str(folder), root, run)
+        if runs[run] is None:
+            continue                   # the run is over: every agent in it has finished
+        lanes |= _running_among(here, files, now, max_age, runs[run])
+    return lanes
+
+
+RUN_RUNNING = ("running", "started", "queued", "pending")
+
+
+def _finished_in_run(folder, workflows, run):
+    """The agent ids of Workflow run `run` that have finished, or None when the whole run has.
+
+    `folder` is the session folder, `workflows` its subagents/workflows folder. A run has ended
+    when <folder>/workflows/<run>.json exists with a status that is not a running one. Else an
+    agent has finished when the run's journal.jsonl has a "result" line for it. A file that is
+    missing says nothing; one that exists and cannot be read raises ScanError; a line that does
+    not parse (one being written) is skipped.
+    """
+    summary = _json_or_none(_read_or_none(os.path.join(folder, "workflows", run + ".json")) or b"")
+    status = summary.get("status") if summary else None
+    if isinstance(status, str) and status.strip().lower() not in RUN_RUNNING:
+        return None
+    raw = _read_or_none(os.path.join(workflows, run, "journal.jsonl"))
+    done = set()
+    for line in (raw or b"").splitlines():
+        rec = _json_or_none(line.strip()) if line.strip() else None
+        if rec and rec.get("type") == "result" and rec.get("agentId"):
+            done.add(str(rec["agentId"]))
+    return done
+
+
+def _unlisted(e):
+    """os.walk's onerror under subagents/workflows/. os.walk skips a folder it cannot list
+    unless this raises, so a folder that cannot be listed is a ScanError; one that does not exist
+    (no workflows folder, or one removed since it was listed) adds nothing."""
+    if not isinstance(e, FileNotFoundError):
+        raise ScanError("could not list %s: %s" % (e.filename, e))
+
+
+def _running_among(folder, names, now, max_age, finished=()):
+    """{lane_id} of the running subagents whose files, named in `names`, are in `folder`, by the
+    rules running_agent_lanes gives."""
     ids = sorted({m.group(1) for m in map(_AGENT_FILE.match, names) if m})
     lanes = set()
     for aid in ids:
-        meta = os.path.join(sub, "agent-%s.meta.json" % aid)
-        transcript = os.path.join(sub, "agent-%s.jsonl" % aid)
+        if aid in finished:
+            continue                   # its run's journal holds its result
+        meta = os.path.join(folder, "agent-%s.meta.json" % aid)
+        transcript = os.path.join(folder, "agent-%s.jsonl" % aid)
         written = None
         for p in (transcript, meta):
             try:
