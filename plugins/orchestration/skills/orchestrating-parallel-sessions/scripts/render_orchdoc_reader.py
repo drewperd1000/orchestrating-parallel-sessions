@@ -183,6 +183,14 @@ try:
 except Exception:  # a partial delivery must not take the reader down: saves then land inline
     LANDING = None
 try:
+    import reader_orders as ORDERS_PAGE
+except Exception:  # a copy without the orders board, or a broken one: no link, /orders answers 404
+    ORDERS_PAGE = None
+try:
+    import orders_mirror as ORDERS_MIRROR
+except Exception:  # a partial delivery must not take the reader down: orders stay on this computer
+    ORDERS_MIRROR = None
+try:
     import reader_restart as RESTART
 except Exception:  # a partial delivery must not take the reader down: it then never restarts
     RESTART = None
@@ -337,7 +345,12 @@ TODAY_TAG_RE = re.compile(r"#([\w-]+/[A-Z]{1,3}\d{1,4}[a-z]?)\)")
 def today_tag_text(slug, eid, title):
     """The text of the §2.0 item that tags `eid` on Do today."""
     t = re.sub(r"\s+", " ", re.sub(r"[\[\]]", "", title or "")).strip()
-    return "Do [%s](http://127.0.0.1:8787/#%s/%s): %s" % (eid, slug, eid, t)
+    try:
+        import reader_link_base
+        port = reader_link_base.reader_port_for(slug)     # another project's Reader has its own
+    except ImportError:
+        port = 8787
+    return "Do [%s](http://127.0.0.1:%d/#%s/%s): %s" % (eid, port, slug, eid, t)
 
 
 def _choice_of(body):
@@ -1156,7 +1169,9 @@ def _audio_src_from_code(code_html):
     u = html.unescape(code_html or "").strip()
     if ASSET_ROOT is None or not _is_audio_path(u) or len(u) > 400 or "\n" in u:
         return None
-    if re.match(r"^[A-Za-z]:[\\/]", u):
+    if os.sep == "/":
+        u = u.replace("\\", "/")              # a path written on Windows, read here
+    if re.match(r"^[A-Za-z]:[\\/]", u) or (os.sep == "/" and u.startswith("/")):
         norm = os.path.normcase(os.path.normpath(u))
         rootn = os.path.normcase(os.path.normpath(str(ASSET_ROOT)))
         if not norm.startswith(rootn + os.sep):
@@ -2092,9 +2107,14 @@ def render_header_controls(it):
                       _p.CHOICE_CLASS[c]) for c in _p.CHOICES)))
     import reader_status as _rs
     if _rs.offer(it):
-        for ch in ("done", "superseded"):
+        for ch in _rs.choices(it):
             tip = ("Mark this item %s without asking a session to do it. You are asked to "
                    "confirm first, and can undo it until the page is reloaded." % _rs.LABEL_FOR[ch])
+            if ch == "defer":
+                tip = ("Take this item off your plate without closing it. It stays where it is, "
+                       "marked Deferred. You are asked to confirm first.")
+            elif ch == "back":
+                tip = ("Set this deferred item to Open again. You are asked to confirm first.")
             left = it.get("todo_left") or 0 if ch == "done" and _rs.is_todo(it["id"]) else 0
             wait = (' title="%d box%s still open. Click to close it anyway."'
                     % (left, " is" if left == 1 else "es are")) if left else ' title="%s"' % tip
@@ -2171,7 +2191,7 @@ def render_entry_html(it, show_doc=False, xref=None):
     return (
         '<article class="entry" id="%s" data-doc="%s" data-id="%s" data-status="%s" '
         'data-sclass="%s" data-plate="%d" data-kind="%s" '
-        'data-today="%d"%s%s data-hay="%s">'
+        'data-today="%d"%s%s%s data-hay="%s">'
         '<h2 class="et"><span class="eid">%s</span> <span>%s</span></h2>'
         '<div class="meta">%s</div>'
         "%s%s"
@@ -2183,7 +2203,7 @@ def render_entry_html(it, show_doc=False, xref=None):
            # The server's decision that this is an instruction item; the page only reads it.
            (' data-ins-item="1" data-ins-count="%d"' % it.get("ins_count", 0))
            if it.get("ins_item") else "",
-           _prio_attr(it),
+           _prio_attr(it), _deferred_attr(it),
            _esc((it["id"] + " " + it["title"]).lower()),
            _esc(it["id"]), title_html or "<em>(untitled)</em>",
            "".join(tags), render_today_buttons(it), render_notes_html(it, xref),
@@ -2263,13 +2283,13 @@ def render_nav_item(it, show_doc=False):
     return (
         '<button type="button" class="ebtn%s" data-goto="%s" data-doc="%s" data-id="%s" '
         'data-status="%s" data-sclass="%s" data-plate="%d" '
-        'data-kind="%s" data-today="%d"%s data-hay="%s">'
+        'data-kind="%s" data-today="%d"%s%s data-hay="%s">'
         '<span class="dot %s"></span><span class="eid">%s</span>'
         '<span class="etitle">%s</span>%s</button>'
         % (" donetoday" if done_today else "",
            _esc(it["dom"]), _esc(it["doc"]), _esc(it["id"]), _esc(it["status"] or ""),
            it["sclass"], 1 if it["plate"] else 0, _esc(it["kind"]),
-           1 if it.get("today") else 0, _prio_attr(it),
+           1 if it.get("today") else 0, _prio_attr(it), _deferred_attr(it),
            _esc((it["id"] + " " + it["title"]).lower()),
            "done" if done_today else it["sclass"], _esc(lead),
            _esc(plain_title(it["title"]) if it.get("today") or it["kind"] == "N" else it["title"]),
@@ -2280,6 +2300,15 @@ PRIO_FILTERS = (("Critical|High", "Critical/High"), ("NOW", "NOW"), ("Critical",
                 ("High", "High"), ("Medium", "Medium"), ("Low", "Low"),
                 ("Hold for Review", "Hold for Review"), ("Don't do", "Don't do"),
                 ("none", "No priority set"))
+
+
+def is_deferred(it):
+    return not it.get("archived") and (it.get("status") or "").upper() == "DEFERRED"
+
+
+def _deferred_attr(it):
+    """` data-deferred="1"`, left out on every other entry."""
+    return ' data-deferred="1"' if is_deferred(it) else ""
 
 
 def _prio_attr(it):
@@ -2619,6 +2648,10 @@ def render_doc_rail(index, active, scripts=None, collections=None):
            # A plain link, not a data-doc button: /done is its own page, not a view of a doc.
            '<a class="dbtn rgap" href="/done" title="What the orchestrators finished, newest first">'
            '<span class="nm">Completed work</span></a>',
+           ('<a class="dbtn" href="/orders" title="The toggles you set for the orchestrators: '
+            'go, hold or the usual rules">'
+            '<span class="nm">Orders</span></a>'
+            if ORDERS_PAGE is not None and not _another_project(ASSET_ROOT) else ""),
            # The folders the user named in the `doc_folders` setting, listed for review. Absent
            # until they name one.
            ('<a class="dbtn" href="/documents" title="The Markdown and text files in the folders '
@@ -3125,6 +3158,16 @@ def render_done_page():
 _include("js")
 
 
+def render_orders_page(token):
+    themer = "".join(
+        '<button type="button" class="tbtn" data-theme-set="%s" aria-pressed="false">%s'
+        "</button>" % (v, lab)
+        for v, lab in (("auto", "Auto"), ("light", "Light"), ("dark", "Dark")))
+    return ORDERS_PAGE.render_page(token, CSS, THEME_BOOT_JS + SIZE_BOOT_JS,
+                                   THEME_WIRE_JS + SIZE_WIRE_JS, themer, FETCH_WITHIN_JS,
+                                   TOKEN_JS.TOKEN_REFRESH_JS)
+
+
 def render_page(index, boot_nav, boot_body, active="__plate__", token="", scripts=None,
                 collections=None):
     """The shell, with the cross-doc view already in it so the landing is instant.
@@ -3135,10 +3178,13 @@ def render_page(index, boot_nav, boot_body, active="__plate__", token="", script
             flat.append({"d": i["doc"], "i": i["id"], "t": i["title"],
                          "c": i["sclass"], "p": 1 if i["plate"] else 0,
                          "h": (i["id"] + " " + i["title"]).lower()})
+            if is_deferred(i):            # left out on the rest, to keep the page small
+                flat[-1]["df"] = 1
     filters = "".join(
         '<button type="button" class="fbtn" data-filter="%s" aria-pressed="%s">%s</button>'
         % (v, "true" if v == "all" else "false", lab)
-        for v, lab in (("all", "All"), ("plate", "On your plate"), ("open", "Open"),
+        for v, lab in (("all", "All"), ("plate", "On your plate"), ("deferred", "Deferred"),
+                       ("open", "Open"),
                        ("resolved", "Resolved"), ("findings", "Findings"),
                        ("today", "Do today"), ("starred", "\u2605 Starred")))
     themer = "".join(
@@ -3486,8 +3532,10 @@ class Reader:
             change_body=COMPARE._change_body if HAS_SCRIPTS else None,
             find_credential=secret_patterns.find_credential) if CVIEW is not None else None
         self.lander = lander
-        self.runner = RUNNER.Runner() if HAS_SCRIPTS else None
+        self.runner = (RUNNER.Runner(root=self.workspace if _another_project(self.workspace) else None)
+                       if HAS_SCRIPTS else None)
         self.landing = landing
+        self.orders_mirror = None
         self._sent = {}
         self._sent_mx = threading.Lock()
         self.reqlog = reqlog
@@ -3623,6 +3671,26 @@ class Reader:
         except Exception:
             return None
         return len(listing["folders"]) if listing["exists"] else None
+
+    def has_orders(self):
+        return ORDERS_PAGE is not None and not _another_project(self.workspace)
+
+    def orders_live(self):
+        """True for the Reader of the main workspace that lands its saves.
+        """
+        return (self.landing is not None
+                and Path(self.workspace).resolve() == Path(orchdoc.PROJECTS).resolve())
+
+    def orders_data(self):
+        return ORDERS_PAGE.data(
+            orchs=[slug for slug, _ in discover_docs(self.workspace)],
+            mirror=ORDERS_MIRROR.status(self.orders_mirror) if ORDERS_MIRROR else None,
+            blocked=ORDERS_PAGE.write_blocked(self.orders_live()))
+
+    def set_order(self, payload, headers):
+        return ORDERS_PAGE.handle_set(
+            payload, headers, blocked=ORDERS_PAGE.write_blocked(self.orders_live()),
+            on_saved=(lambda row: self.orders_mirror.kick()) if self.orders_mirror else None)
 
     def viewable(self, rel):
         """(text, relposix, kind) for a text file under the workspace, or (None, why).
@@ -4089,12 +4157,12 @@ def make_handler(reader):
                 except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                     return False
 
-        def _send(self, body, ctype="text/html; charset=utf-8", code=200):
+        def _send(self, body, ctype="text/html; charset=utf-8", code=200, extra=()):
             raw = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
-            for _k, _v in GATE.SAFE_HEADERS:
+            for _k, _v in tuple(GATE.SAFE_HEADERS) + tuple(extra):
                 self.send_header(_k, _v)
             self.end_headers()
             self._write_body(raw)
@@ -4191,6 +4259,10 @@ def make_handler(reader):
                         import batch_approval
                     except ImportError:
                         self._send("not found: this copy has no bulk-approval page",
+                                   "text/plain; charset=utf-8", 404)
+                        return
+                    if _another_project(reader.workspace):
+                        self._send("not found: this project has no bulk-approval page",
                                    "text/plain; charset=utf-8", 404)
                         return
                     body, code = batch_approval.page_for(urllib.parse.unquote(path[7:]))
@@ -4294,6 +4366,17 @@ def make_handler(reader):
                         w = "48h"
                     self._json(DONE.feed(reader.workspace, DONE.DEFAULT_REF,
                                          DONE.parse_window(w), block=False))
+                    return
+                if path in ("/orders", "/orders/data"):
+                    if not reader.has_orders():
+                        self._send("not found: this Reader has no orders page",
+                                   "text/plain; charset=utf-8", 404)
+                    elif path == "/orders":
+                        self._send(render_orders_page(reader.token), extra=(
+                            ("X-Frame-Options", "DENY"),
+                            ("Content-Security-Policy", "frame-ancestors 'none'")))
+                    else:
+                        self._json(reader.orders_data())
                     return
                 if path == "/search":
                     q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -4531,7 +4614,7 @@ def make_handler(reader):
                 if act == "status":
                     choice, reason = payload.get("choice"), payload.get("reason") or ""
                     if choice not in _rs.STATUS_FOR:
-                        return no("the choice is done or superseded")
+                        return no("the choice is done, superseded, defer or back")
                     if not isinstance(reason, str) or len(reason) > 1000:
                         return no("the reason is one short line")
                     if not any(i["id"] == eid and _rs.offer(i) for i in model["entries"]):
@@ -4634,6 +4717,17 @@ def make_handler(reader):
             if path.startswith("/script-review-request/"):
                 self._review_request_post(
                     urllib.parse.unquote(path[len("/script-review-request/"):]))
+                return
+            if path == "/orders/set":
+                payload, err = _reader_gate(self.headers, self.rfile, reader.token, reader.port,
+                                            host=HOST)
+                if err:
+                    self._json({"ok": False, "error": err[1]}, err[0])
+                elif not reader.has_orders():
+                    self._json({"ok": False, "error": "this Reader has no orders page"}, 404)
+                else:
+                    code, obj = reader.set_order(payload, self.headers)
+                    self._json(obj, code)
                 return
             if path == "/image":
                 self._image_post()
@@ -5134,7 +5228,7 @@ def _bind(a, wait=None, say=None):
 
 
 class _Server(ThreadingHTTPServer):
-    allow_reuse_address = False
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
     def __init__(self, *args, **kw):
@@ -5382,6 +5476,30 @@ def _audit_in_background(idx, ws, timer, out, done=None):
     return t
 
 
+def _another_project(workspace):
+    """True when `workspace` belongs to another project than the one holding these tools. The
+    bulk-approval pages and the library runner are the tools' own project's, so such a Reader
+    neither shows nor starts them."""
+    try:
+        import project_config
+        import project_workspace
+        here = project_config.project_for(workspace)
+        return bool(here) and not project_workspace.same(here, project_config.project_for(__file__))
+    except Exception:
+        return False
+
+
+def _link_service_reaches(workspace, port):
+    """True when `workspace` is a project whose config names `port`: the link service sends a
+    second project's entry links to that port, so the printed links do reach this Reader."""
+    try:
+        import project_config
+        import project_workspace
+        return project_workspace.reader_port(project_config.project_for(workspace)) == port
+    except Exception:
+        return False
+
+
 def main(argv=None):
     held = {}
     try:
@@ -5506,6 +5624,11 @@ def _main(argv, held):
         lander.on_approve_landed = lambda job: reader.runner.start()
     if landing not in (None, INLINE_LANDING):
         landing.start()
+    if (landing is not None and ORDERS_MIRROR is not None and reader.has_orders()
+            and not ORDERS_PAGE.write_blocked(reader.orders_live())):
+        reader.orders_mirror = ORDERS_MIRROR.Mirror(ws, log=StampedLog(rlog),
+                                                   alert=ORDERS_MIRROR.raise_alert)
+        reader.orders_mirror.start()
     srv.RequestHandlerClass = make_handler(reader)
     timer.record("TOTAL to serving", time.monotonic() - _IMPORT_T0)
     _audit_log = StampedLog(rlog)
@@ -5520,7 +5643,7 @@ def _main(argv, held):
     # The links `orchdoc.py add` and `plate` print are built from `orchdoc.link_port()`, so a
     # reader started on any other port has to be told to them, or those links reach nothing.
     _link_port = orchdoc.link_port()
-    if a.port != _link_port:
+    if a.port != _link_port and not _link_service_reaches(ws, a.port):
         print("links: the links orchdoc.py prints point at port %d, and this reader is on port %d."
               % (_link_port, a.port))
         print("       To make them reach this reader, set \"reader_port\": %d in the workspace's"

@@ -118,6 +118,10 @@ _SERIES = _pre_label_series()
 # With no series configured nothing is refused: the pattern is one that cannot match.
 PRE_LABEL = (re.compile(r"(?<![\w/\\.#@-])(?:%s)-[0-9]+(?![\w/\\@-])" % "|".join(_SERIES))
              if _SERIES else re.compile(r"(?!x)x"))
+# The letters of a pre-label with nothing asked of what stands beside them. Every label
+# `bare_pre_labels` finds in a line is found by this too, so a line it does not match holds none.
+PRE_LABEL_ANYWHERE = (re.compile(r"(?:%s)-[0-9]" % "|".join(_SERIES))
+                      if _SERIES else re.compile(r"(?!x)x"))
 
 _PL_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _PL_INLINE_CODE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")

@@ -17,7 +17,8 @@ lane committing product code on its own branch never sees this.
   test:     python <scripts>/orchdoc_precommit.py --selftest
 
 A second mode, --refuse-shared-main, is its own line in the same hook: it refuses any commit on
-the shared checkout's `main` (see refuse_shared_main).
+the shared checkout's `main` (see refuse_shared_main). A third, --pre-push, runs from the pre-push
+hook and reports a push to main of an OrchDoc change that skipped the gates (see plain_push).
 
 NOTE ON DURABILITY: `.git/hooks/` is not versioned, so this does not survive a fresh
 clone. `--install` is idempotent and belongs in the workspace setup path. The guard is
@@ -61,7 +62,8 @@ def _workspace_here():
         if (cand / ".orchdoc-config.json").exists() or any(cand.glob("ORCHESTRATOR-DECISIONS-*.md")):
             return cand
     p = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-                       capture_output=True, text=True, creationflags=flags())
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=flags())
     return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
 
@@ -124,7 +126,8 @@ exit 0
 def git(args, cwd=PROJECTS):
     try:
         p = subprocess.run(["git", "-C", str(cwd)] + args,
-                           capture_output=True, text=True, timeout=20, creationflags=flags())
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=20, creationflags=flags())
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except Exception:
         return 1, "", ""
@@ -407,8 +410,10 @@ def check_hook(all_repos=False):
     """Report whether the hook that RUNS matches the template that would be installed.
     """
     if all_repos:
-        bad = 0
         rows = _rows()
+        # Only the workspace repo gets the pre-merge-commit hook (install_premerge).
+        merge_rc = _report_premerge() if any(r == PROJECTS for r, _ in rows) else 0
+        bad = 0
         for repo, body in rows:
             status, detail = _audit_one(repo, body)
             if status in ("broken", "missing"):
@@ -420,8 +425,52 @@ def check_hook(all_repos=False):
             print("         Fix: python <scripts>/orchdoc_precommit.py --install-all")
             return 1
         print("[ok] every repo runs its full guard chain.")
+        return merge_rc
+    rc = _check_hook_one()
+    merge_rc = _report_premerge()
+    return rc or merge_rc
+
+
+def _premerge_state():
+    """(status, detail) for the workspace repo's pre-merge-commit hook, the words `_audit_one` uses."""
+    if not (Path(HOOK_SCRIPTS) / "merge_loss_guard.py").is_file():
+        return "skip", "this setup does not carry merge_loss_guard.py"
+    rc, common, _ = git(["rev-parse", "--git-common-dir"], cwd=PROJECTS)
+    if rc != 0:
+        return "skip", "not a git repo"
+    common = Path(common)
+    target = (common if common.is_absolute() else Path(PROJECTS) / common) / "hooks" / "pre-merge-commit"
+    if not target.exists():
+        return "missing", "no hook at %s" % target
+    cur = target.read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"^\s*python\s+[^\n]*merge_loss_guard\.py", cur, re.M):
+        return "broken", "%s does not run merge_loss_guard.py" % target
+    m = re.search(r'^S="([^"]*)"', cur, re.M)
+    if m and not (Path(m.group(1)) / "merge_loss_guard.py").is_file():
+        return "broken", "merge_loss_guard.py is not in %s" % m.group(1)
+    if not _same(cur, PREMERGE_BODY):
+        return "differs", "%s runs the guard but is not the template" % target
+    return "ok", "matches the template"
+
+
+def _report_premerge():
+    try:
+        import hook_mode
+        mode = hook_mode.mode("premerge_hook_check", default="warn")
+    except Exception:
+        mode = "warn"
+    if mode == "off":
         return 0
-    return _check_hook_one()
+    status, detail = _premerge_state()
+    if status == "skip":
+        return 0
+    print("  [%-7s] pre-merge-commit hook: %s" % (status, detail))
+    if status not in ("missing", "broken"):
+        return 0
+    print("  [%s] a merge that commits by itself is not checked for dropped lines. Fix: "
+          "python <scripts>/orchdoc_precommit.py --install"
+          % ("REFUSE" if mode == "block" else "warn"))
+    return 1 if mode == "block" else 0
 
 
 def _check_hook_one():
@@ -581,6 +630,14 @@ PREPUSH_BODY = """#!/bin/sh
 # Installed by orchdoc_precommit.py --install-prepush
 # Only exit 9 from a check refuses a push; anything else is a crash and must not stop it.
 """ + _S_LINE + """LINES=$(cat)
+if [ -f "$S/protected_push_guard.py" ]; then
+    printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/protected_push_guard.py" --pre-push "$1"
+    [ $? -eq 9 ] && exit 1
+fi
+if [ -f "$S/orchdoc_precommit.py" ]; then
+    printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/orchdoc_precommit.py" --pre-push
+    [ $? -eq 9 ] && exit 1
+fi
 if [ -f "$S/orchdoc_putback.py" ]; then
     printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/orchdoc_putback.py" --pre-push
     [ $? -eq 9 ] && exit 1
@@ -589,8 +646,94 @@ if [ -f "$S/reader_speed_gate.py" ]; then
     printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/reader_speed_gate.py" --pre-push
     [ $? -eq 9 ] && exit 1
 fi
+if [ -f "$S/cloud_hook_prepush.py" ]; then
+    printf '%s\\n' "$LINES" | PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 python "$S/cloud_hook_prepush.py" --pre-push
+    [ $? -eq 9 ] && exit 1
+fi
 exit 0
 """
+
+
+PLAIN_PUSH_HOOK = "orchdoc_plain_push"
+PLAIN_PUSH_ESCAPE = "ORCHDOC_PLAIN_PUSH_OK"
+LANDER_TRAILER = "Orchdoc-Lander"
+ORCHDOC_NAME_RE = re.compile(r"^ORCHESTRATOR-DECISIONS-o\d+\.md$")
+ZERO_SHA_RE = re.compile(r"^0+$")
+
+
+def _git_utf8(repo, args):
+    """`git`, with the output read as UTF-8: a commit subject may hold any character."""
+    try:
+        p = subprocess.run(["git", "-C", str(repo)] + args, capture_output=True, timeout=60,
+                           encoding="utf-8", errors="replace", creationflags=flags())
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return p.returncode, p.stdout
+
+
+def ungated_orchdoc_commits(repo, revs):
+    """[(sha, subject, [doc, ...])] of the commits `revs` selects that change an OrchDoc and carry
+    no lander trailer. `revs` is what `git log` takes: ["<new>", "^<old>"]."""
+    rc, out = _git_utf8(repo, ["log", "-c", "--name-only", "--no-renames", "--full-history",
+                               "--format=%x01%H%x09%(trailers:key=" + LANDER_TRAILER
+                               + ",valueonly,separator=%x2C)%x09%s"] + list(revs)
+                        + ["--", ":(top,glob)ORCHESTRATOR-DECISIONS-*.md"])
+    if rc != 0:
+        return []
+    found = []
+    for block in out.split("\x01")[1:]:
+        head, _, names = block.partition("\n")
+        sha, lander, subject = (head.split("\t", 2) + ["", ""])[:3]
+        docs = [n for n in names.split("\n") if ORCHDOC_NAME_RE.match(n)]
+        if docs and not lander.strip():
+            found.append((sha, subject, docs))
+    return found
+
+
+def plain_push(lines, repo=None):
+    """The pre-push check, on git's stdin lines. 9 refuses (block mode only), 0 lets it through."""
+    try:
+        import hook_mode
+        mode = hook_mode.mode(PLAIN_PUSH_HOOK, default="warn")
+    except Exception:
+        hook_mode, mode = None, "warn"
+    if mode == "off":
+        return 0
+    repo = repo or os.getcwd()
+    found = []
+    for line in lines:
+        parts = line.split()
+        if (len(parts) != 4 or parts[2] != "refs/heads/" + CANONICAL_BRANCH
+                or ZERO_SHA_RE.match(parts[1])):
+            continue
+        known = (not ZERO_SHA_RE.match(parts[3])
+                 and _git_utf8(repo, ["cat-file", "-e", parts[3]])[0] == 0)
+        # With no remote tip to compare with, only the pushed tip itself can be read.
+        found += ungated_orchdoc_commits(repo, [parts[1], "^" + parts[3]] if known
+                                         else ["--max-count=1", "--no-walk", parts[1]])
+    if not found:
+        return 0
+    why = os.environ.get(PLAIN_PUSH_ESCAPE, "").strip()
+    block = mode == "block" and len(why) < 10
+    print("[orchdoc] %s: this push to %s changes an OrchDoc without `orchdoc.py commit`, so none "
+          "of its gates ran." % ("BLOCKED" if block else "WARNING", CANONICAL_BRANCH),
+          file=sys.stderr)
+    for sha, subject, docs in found[:10]:
+        print("    %s %s  (%s)" % (sha[:9], subject[:70], ", ".join(docs)), file=sys.stderr)
+    if len(found) > 10:
+        print("    and %d more" % (len(found) - 10), file=sys.stderr)
+    slug = re.sub(r"^ORCHESTRATOR-DECISIONS-|\.md$", "", found[0][2][0])
+    print("    Land the doc from your working copy instead; it works from any branch or worktree:",
+          file=sys.stderr)
+    print("      python <scripts>/orchdoc.py commit --doc %s -m \"...\" --commit" % slug,
+          file=sys.stderr)
+    if mode == "block":
+        print("    %s  %s=\"<why>\" git push ..." % (
+            "ALLOWED by" if not block else "Deliberate?", PLAIN_PUSH_ESCAPE), file=sys.stderr)
+    if hook_mode is not None and not block:
+        hook_mode.warn(PLAIN_PUSH_HOOK, {"why": why[:200], "commits": [
+            {"commit": s[:9], "subject": j[:120], "docs": d} for s, j, d in found[:20]]})
+    return REFUSE if block else 0
 
 
 def install_prepush():
@@ -610,6 +753,65 @@ def install_prepush():
             return 0
         print("[note] previous pre-push saved as %s" % _backup(target, cur).name)
     target.write_text(PREPUSH_BODY, encoding="utf-8", newline="\n")
+    try:
+        os.chmod(str(target), 0o755)
+    except OSError:
+        pass
+    print("[ok] installed: %s" % target)
+    return 0
+
+
+PREMERGE_BODY = """#!/bin/sh
+# Installed by orchdoc_precommit.py --install
+# Only exit 9 from the check refuses the merge; anything else is a crash and must not stop it.
+""" + _S_LINE + VERDICT_FIRST + """
+python "$S/merge_loss_guard.py" --pre-merge-commit "$(git rev-parse --show-toplevel)"
+[ $? -eq 9 ] && exit 1
+exit 0
+"""
+
+
+PREPMSG_BODY = """#!/bin/sh
+# Installed by orchdoc_precommit.py --install
+# Only exit 9 from the check refuses the commit; anything else is a crash and must not stop it.
+[ "$2" = commit ] && exit 0
+G=${1%/*}
+[ -f "$G/CHERRY_PICK_HEAD" ] || [ -f "$G/rebase-merge/done" ] || exit 0
+[ -f "$G/rebase-merge/done" ] && [ -f "$G/CHERRY_PICK_HEAD" ] && [ ! -f "$G/rebase-merge/strategy" ] \\
+    && [ ! -f "$G/rebase-merge/strategy_opts" ] && exit 0
+""" + _S_LINE + VERDICT_FIRST + """
+python "$S/merge_loss_guard.py" --prepare-commit-msg "$(git rev-parse --show-toplevel)"
+[ $? -eq 9 ] && exit 1
+exit 0
+"""
+
+
+def install_prepmsg(repo=None):
+    """Write the workspace repo's prepare-commit-msg hook, saving a copy of anything different."""
+    return install_premerge(repo, PREPMSG_BODY, "prepare-commit-msg")
+
+
+def install_premerge(repo=None, body=None, name="pre-merge-commit"):
+    """Write the workspace repo's `name` hook, saving a copy of anything different."""
+    if not (Path(HOOK_SCRIPTS) / "merge_loss_guard.py").is_file():
+        return 0                      # a setup without this guard gets no hook for it
+    repo = PROJECTS if repo is None else repo
+    body = PREMERGE_BODY if body is None else body
+    rc, common, _ = git(["rev-parse", "--git-common-dir"], cwd=repo)
+    if rc != 0:
+        print("not a git repo: %s" % repo, file=sys.stderr)
+        return 2
+    common = Path(common)
+    hooks = (common if common.is_absolute() else Path(repo) / common) / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    target = hooks / name
+    if target.exists():
+        cur = target.read_text(encoding="utf-8", errors="replace")
+        if _same(cur, body):
+            print("[ok] %s already current: %s" % (name, target))
+            return 0
+        print("[note] previous %s saved as %s" % (name, _backup(target, cur).name))
+    target.write_text(body, encoding="utf-8", newline="\n")
     try:
         os.chmod(str(target), 0o755)
     except OSError:
@@ -645,15 +847,21 @@ if __name__ == "__main__":
         if arg == "--install":
             rc_one = install()
             install_prepush()
+            install_premerge()
+            install_prepmsg()
             sys.exit(rc_one)
         if arg == "--install-all":
             rc_all = install_all()
             install_prepush()
+            install_premerge()
+            install_prepmsg()
             sys.exit(rc_all)
         if arg == "--install-missing":
             sys.exit(install_missing())
         if arg == "--install-prepush":
             sys.exit(install_prepush())
+        if arg == "--pre-push":
+            sys.exit(plain_push(sys.stdin.read().splitlines()))
         if arg == "--check-hook":
             sys.exit(check_hook(all_repos="--all" in sys.argv))
         if arg == "--selftest":

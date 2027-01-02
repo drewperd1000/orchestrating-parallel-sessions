@@ -28,7 +28,7 @@ def cmd_clones(args):
             print("  [--]    %-34s no origin/main to compare" % r.name)
             continue
         n = int(behind)
-        rc3, dirty, _ = git(["status", "--porcelain"], cwd=r)
+        rc3, dirty, _ = git(["--no-optional-locks", "status", "--porcelain"], cwd=r)
         ndirty = len([x for x in dirty.splitlines() if x.strip()])
         if n == 0:
             print("  [OK]    %-34s current  (%s)" % (r.name, head))
@@ -137,6 +137,20 @@ def cmd_verify(args):
         print("  oracle: git rev-list --count HEAD..%s -> %s" % (CANONICAL_REF, n))
         if rc != 0 or not n.isdigit():
             print("  UNKNOWN - no %s to compare against" % CANONICAL_REF)
+            return 1
+        old = []
+        if n == "0":
+            top = _vgit(["rev-parse", "--show-toplevel"], cwd=repo)[1].strip()
+            for d in sorted(Path(top or repo).glob("ORCHESTRATOR-DECISIONS-*.md")):
+                why = stale_copy_reason(d)
+                if why:
+                    old.append("%s on disk is an old copy: %s" % (d.name, why))
+            print("  oracle: each OrchDoc on disk against %s's copy of it" % CANONICAL_REF)
+        for o in old:
+            print("  STALE - %s" % o)
+        if old:
+            print("  HEAD itself is current. Read these from %s, and do not write into them."
+                  % CANONICAL_REF)
             return 1
         print("  %s" % ("CURRENT" if n == "0" else
                         "STALE - %s commits behind. Every claim made from this tree is "

@@ -198,6 +198,7 @@ def _tip_note(doc, name, pre, snapshot):
         base = old["base"]
     else:
         base, live = pre_blob, []
+        _keep_base(pre, doc)
     _tip_write(doc, {"v": 1, "doc": os.path.relpath(str(doc), str(PROJECTS)).replace("\\", "/"),
                      "tip": _text_blob(snapshot), "base": base, "jobs": live + [name],
                      "at": _now_iso()})
@@ -371,7 +372,7 @@ def _undo_failed_write(doc, raw, post):
     work, so it is left alone and the refusal says so. `raw` is the file's bytes decoded, and
     `write_doc` writes it with no newline translation, so the bytes come back as they were."""
     try:
-        write_doc(doc, raw, expect=post)
+        write_for_reader(doc, raw, expect=post)
     except (DocPathError, OSError) as ex:
         return (". It could NOT be taken back out of the file (%s), so look at %s before "
                 "sending it again" % (ex, doc.name))

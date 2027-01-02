@@ -138,8 +138,10 @@ class Restarter:
     def _look(self):
         """Re-read the set after any file's stat moved; fills `pending`."""
         self.files = import_closure(self.entry, self.scripts_dir)
-        cur = dict((p, _digest(p)) for p in self.files)
+        # The stats first: a file written while the contents are read then differs from its
+        # stat, and the next step looks again. The other way round it was never seen.
         self.stats = dict((p, _stat_sig(p)) for p in self.files)
+        cur = dict((p, _digest(p)) for p in self.files)
         diff = [p for p in sorted(set(cur) | set(self.base))
                 if cur.get(p) != self.base.get(p)]
         self.pending = diff
@@ -174,6 +176,8 @@ class Restarter:
                       % names)
             return False
         bad = compile_problem(self.files)
+        if dict((p, _stat_sig(p)) for p in self.files) != self.stats:
+            return False      # written during the compile check: the next step looks, then settles
         if bad:
             self._say(("bad", sig), "restart: NOT restarting - %s does not compile: %s"
                       % (Path(bad[0]).name, str(bad[1])[:200]))

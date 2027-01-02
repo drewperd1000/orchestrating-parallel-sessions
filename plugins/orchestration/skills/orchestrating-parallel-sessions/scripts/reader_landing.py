@@ -74,6 +74,27 @@ COPY_PAST_BEST = 12        # versions read past the closest one found, before th
 #: last write to each doc, which tells a copy waiting for its saves to land from a stuck one.
 TIPS_REL = QUEUE_REL + "/tips"
 NORMAL_REL = QUEUE_REL + "/normal-priority"
+NORMAL_UNTIL_REL = QUEUE_REL + "/normal-until"
+NORMAL_WINDOW = 1800.0     # seconds
+NORMAL_WAITING = 3         # this many changes waiting: normal priority
+GROUP_MAX = 20             # must equal `orchdoc.LAND_GROUP_MAX`
+GROUP_SEP = "|"            # must equal `orchdoc.LAND_GROUP_SEP`
+
+#: What git prints when GitHub cannot be reached.
+_NET_RE = re.compile(r"unable to access|failed to connect|could not resolve host|couldn't "
+                     r"connect|connection (was reset|reset|timed out|refused)|early eof|rpc "
+                     r"failed|remote end hung up|unexpected disconnect|network is unreachable", re.I)
+
+
+def plain_why(detail):
+    """The reason the page shows. A network failure is said in ordinary words; anything else is
+    unchanged. The log keeps the raw text."""
+    if "TimeoutExpired" in detail and re.search(r"git (fetch|push) timed out|'(fetch|push)'",
+                                                detail):
+        return "GitHub did not answer in time; check the Wi-Fi"
+    if _NET_RE.search(detail) and "returned error" not in detail:
+        return "GitHub could not be reached from this computer; check the Wi-Fi"
+    return detail
 
 
 def job_keys(op):
@@ -121,6 +142,8 @@ class LandingWorker:
         self._state = {}        # job name -> its failures so far
         self._unreadable = {}   # job name -> why it could not be read
         self._running = None    # the job being landed now
+        self._grouped = set()
+        self._no_group = False
         self._stuck = {}        # doc -> notes on this computer its last landing left off main
         self._last = None       # the last landing that succeeded
         self._landed = 0
@@ -253,7 +276,7 @@ class LandingWorker:
                 if left > 0:
                     meta, wait = None, left      # a save just came in: let the burst finish
                 if meta is not None:
-                    self._land(meta)
+                    self._land(meta, self._followers(meta))
                     continue
             except Exception as ex:          # the thread must outlive any one bad pass
                 self.log("landing: the worker hit %s: %s" % (type(ex).__name__, ex))
@@ -297,6 +320,62 @@ class LandingWorker:
             os.unlink(str(self.workspace / NORMAL_REL / name))
         except OSError:
             pass
+
+    def _wants_normal(self, name):
+        """Does this try run at normal priority? Yes once a try of it timed out, for
+        NORMAL_WINDOW after any below-normal try did, and with NORMAL_WAITING changes waiting."""
+        if self._is_normal(name):
+            return True
+        try:
+            left = float((self.workspace / NORMAL_UNTIL_REL).read_text(encoding="utf-8")) \
+                - time.time()
+            if 0 < left <= NORMAL_WINDOW:
+                return True
+        except (OSError, ValueError):
+            pass
+        try:
+            names = [n for n in os.listdir(str(self.dir)) if JOB_NAME_RE.match(n)]
+        except OSError:
+            return False
+        with self._mx:
+            waiting = sum(1 for n in names if not (self._state.get(n) or {}).get("parked"))
+        return waiting >= NORMAL_WAITING
+
+    def _open_normal_window(self):
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.workspace / NORMAL_UNTIL_REL).write_text(str(time.time() + NORMAL_WINDOW),
+                                                           encoding="utf-8")
+        except OSError as ex:
+            self.log("landing: could not write %s (%s)" % (NORMAL_UNTIL_REL, type(ex).__name__))
+
+    def _followers(self, head):
+        """The changes of `head`'s doc that can land with it, in order: the ones straight after
+        it that are ready. It stops at the first that is waiting or parked, that shares a note
+        or entry with a parked one, or that deletes an instruction (a delete main refuses puts
+        the file back, so it is only ever first)."""
+        now = time.monotonic()
+        with self._mx:
+            state = dict((k, dict(v)) for k, v in self._state.items())
+            metas = sorted((m for _k, m in self._meta.values()
+                            if m and m["doc"] == head["doc"]),
+                           key=lambda m: (m["seq"], m["name"]))
+        first = state.get(head["name"]) or {}
+        if self._no_group or first.get("parked") or first.get("content") or first.get("alone"):
+            return []
+        out, blocked = [], set()
+        for m in metas:
+            st = state.get(m["name"]) or {}
+            if (m["seq"], m["name"]) <= (head["seq"], head["name"]):
+                if st.get("parked") and m["name"] != head["name"]:
+                    blocked |= m["keys"]
+                continue
+            if len(out) >= GROUP_MAX - 1 or st.get("parked") or st.get("content") \
+                    or st.get("next", 0.0) > now or m["op"] in ("withdraw", "retire") \
+                    or blocked & m["keys"] or not (self.dir / m["name"]).exists():
+                break
+            out.append(m)
+        return out
 
     def _job_gone(self, name):
         """True only when the job file is not there. Any other error (Windows refuses a file
@@ -433,17 +512,20 @@ class LandingWorker:
                 break
         return best, wait
 
-    def _land(self, meta):
+    def _land(self, meta, followers=()):
         name = meta["name"]
         with self._mx:
             self._running = name
+            self._grouped = set(m["name"] for m in followers)
         res, why = None, ""
+        more = {}
         timed_out = False
-        normal = self._is_normal(name)
+        normal = self._wants_normal(name)
+        job_arg = GROUP_SEP.join([str(self.dir / name)] + [m["name"] for m in followers])
         try:
             env = dict(os.environ, ORCHDOC_WORKSPACE=str(self.workspace))
             p = subprocess.Popen([self.python, str(self.orchdoc), "land-job",
-                                  "--job", str(self.dir / name), "--json"],
+                                  "--job", job_arg, "--json"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, cwd=str(self.workspace), env=env,
                                  creationflags=flags(_normal_priority() if normal
@@ -474,8 +556,10 @@ class LandingWorker:
                 except ValueError:
                     continue
                 if isinstance(got, dict) and "ok" in got:
-                    res = got
-                    break
+                    if got.get("job") not in (None, name):
+                        more.setdefault(got["job"], got)
+                    elif res is None:
+                        res = got
             if res is None and not why:
                 tail = (err or b"").decode("utf-8", "replace").strip().splitlines()
                 why = "orchdoc.py land-job gave no result (exit %s)%s" % (
@@ -486,9 +570,17 @@ class LandingWorker:
             self._proc = None
             with self._mx:
                 self._running = None
-        self._record(meta, res, why, timed_out=timed_out)
+                self._grouped = set()
+        if followers and res is not None and not res.get("ok") \
+                and "is not a job in this workspace" in str(res.get("error")):
+            self._no_group = True      # an orchdoc.py from before groups: one at a time
+            return
+        self._record(meta, res, why, timed_out=timed_out, low=not normal)
+        for m in followers:
+            if m["name"] in more:
+                self._record(m, more[m["name"]], "")
 
-    def _record(self, meta, res, why, timed_out=False):
+    def _record(self, meta, res, why, timed_out=False, low=False):
         """Remember how one landing went. The log line is written after the lock is let go, so
         a slow console can never hold up `status()` and with it a page request.
 
@@ -498,6 +590,8 @@ class LandingWorker:
         name, doc = meta["name"], meta["doc"]
         now = time.monotonic()
         mark = None
+        if low and (timed_out or _fetch_timed_out(res)):
+            self._open_normal_window()
         with self._mx:
             if res is not None and res.get("restored"):
                 self._state.pop(name, None)
@@ -576,7 +670,8 @@ class LandingWorker:
                     st["changed"] += 1
                     pause = CHANGED_PAUSE
                 else:
-                    st["kind"], st["why"], st["when"] = kind, detail[:400], time.time()
+                    st["kind"], st["why"], st["when"] = (kind, plain_why(detail)[:400],
+                                                         time.time())
                     st["changed"] = 0
                     st["attempts"] += 1
                     st["content"] = st["content"] + 1 if kind == "content" else 0
@@ -584,6 +679,8 @@ class LandingWorker:
                     if st["content"] >= PARK_AFTER:
                         st["parked"] = True
                         pause = MAX_PAUSE
+                if timed_out and not low:
+                    st["alone"] = True
                 if timed_out or _fetch_timed_out(res):
                     st["normal"] = True
                     mark = True
@@ -627,7 +724,8 @@ class LandingWorker:
                              != m.get("nid", "") else "",
                              "entry_final": m.get("entry_now", "") if m.get("entry_now", "")
                              != m.get("entry", "") else "",
-                             "op": m.get("op", ""), "running": n == self._running,
+                             "op": m.get("op", ""),
+                             "running": n == self._running or n in self._grouped,
                              "state": ("unreadable" if n in self._unreadable else
                                        "parked" if st.get("parked") else
                                        "failing" if st.get("attempts") else "waiting"),

@@ -62,6 +62,24 @@ def outside_fences(text):
     return re.sub(r"^```.*?^```", "", text, flags=re.S | re.M)
 
 
+_DOCSTRINGS = {}
+_DOCSTRINGS_MOST = 4096
+
+
+def _docstring(text):
+    """The module docstring of Python source `text`; raises what ast.parse raises."""
+    import ast
+    import hashlib
+    key = hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=20).digest()
+    if key not in _DOCSTRINGS:
+        found = ast.get_docstring(ast.parse(text)) or ""
+        if len(_DOCSTRINGS) >= _DOCSTRINGS_MOST:
+            _DOCSTRINGS.clear()
+        _DOCSTRINGS[key] = found
+        return found
+    return _DOCSTRINGS[key]
+
+
 def declaration_region(text, path=None):
     """The part of an artifact where a marker counts as ITS OWN declaration.
 
@@ -71,8 +89,7 @@ def declaration_region(text, path=None):
     """
     if path is not None and str(path).lower().endswith(".py"):
         try:
-            import ast
-            return ast.get_docstring(ast.parse(text)) or ""
+            return _docstring(text)
         except (SyntaxError, ValueError, RecursionError):
             return text[:SCRIPT_PROSE_CAP]
     return text

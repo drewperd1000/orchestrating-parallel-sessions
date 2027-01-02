@@ -53,7 +53,17 @@ def _reader_ports():
         port = str(orchdoc_config.load().get("reader_port", "")).strip()
     except Exception:
         port = ""
-    return "8787|%s" % port if port.isdigit() and port != "8787" else "8787"
+    ports = ["8787"]
+    try:  # in another project's session, that project's Reader is a Reader too
+        import project_workspace
+        other = project_workspace.other_project()
+        theirs = str(project_workspace.reader_port(other) or "")
+    except Exception:
+        theirs = ""
+    for extra in (port, theirs):
+        if extra.isdigit() and extra not in ports:
+            ports.append(extra)
+    return "|".join(ports)
 
 
 try:
@@ -406,6 +416,23 @@ class Docs:
         return best[0] if best else None
 
 
+
+OWNER_MISSING = "the link text does not say whose entry it is"
+
+
+def owner_missing(text, orch):
+    """[(doc, id, why, offset)] for each link to another group's entry labelled with a bare id."""
+    out = []
+    for m in _prose(text)[1]:
+        rm = _reader_match(m.group("target"))
+        if not rm or rm[0] == orch:
+            continue
+        for l_orch, eid, off in _ids_in(m.group("label")):
+            if l_orch is None and eid == rm[1]:
+                out.append((rm[0], eid, OWNER_MISSING, m.start("label") + off))
+    return out
+
+
 def findings(text, orch, workspace):
     """[(bad, replacement, offset, names)] for a message from session `orch`, or [] when it
     passes.
@@ -413,6 +440,7 @@ def findings(text, orch, workspace):
     if not text or not orch:
         return []
     candidates, file_lines = scan(text)
+    candidates = sorted(candidates + owner_missing(text, orch), key=lambda c: c[3])
     if not candidates and not file_lines:
         return rule_findings(text)
     docs = Docs(workspace)
@@ -871,6 +899,131 @@ def report_scripts(bad):
     return "\n".join(lines) + "\n"
 
 
+_QTY = (r"(?:\d+(?:\.\d+)?(?:\s*(?:-|to|\u2013)\s*\d+(?:\.\d+)?)?\+?|an?|one|two|three|four|five|"
+        r"six|seven|eight|nine|ten|twelve|twenty|half(?:\s+an?)?|a\s+few|a\s+couple(?:\s+of)?|"
+        r"several)")
+_UNIT = r"(?:developer|dev|engineering|engineer|person|man)[\s-]*(?:hour|day)s?"
+ESTIMATE = re.compile(r"(?<![\w.])%s[\s-]+%s\b" % (_QTY, _UNIT), re.I)
+ASKED_FOR_IT = re.compile(r"\b%s\b" % _UNIT, re.I)
+BLOCKQUOTE = re.compile(r"(?m)^[ \t]*>.*$")
+QUOTED = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+COMMAND_SPAN = re.compile(r"(`+)\s*(?:python3?|node|git|gh|npm|npx|cat|ls|bash|cd)\s[^`\n]*\1")
+_DOC_EXT = (r"(?:md|html?|pdf|png|jpe?g|gif|webp|svg|csv|tsv|xlsx?|docx?|pptx?|txt|mp3|mp4|wav|"
+            r"mov|zip)")
+# The lookbehind starts a match only where a word starts, so one very long word stays fast.
+DOC_NAME = re.compile(r"(?<![^\s`\"'()\[\]|,;])[^\s`\"'()\[\]|,;]*[^\s`\"'()\[\]|,;./\\]\.%s(?![\w/\\-]|\.\w)" % _DOC_EXT,
+                      re.I)
+ABSOLUTE = re.compile(r"^(?:/|~[\\/]|[A-Za-z]:[\\/]|\\\\)")
+WEB_ADDRESS = re.compile(r"://|^[\w-]+(?:\.[\w-]+)*\.(?:com|co|io|app|dev|org|net)/", re.I)
+# Instruction files a reply discusses as things, not pages to open.
+GENERIC_NAMES = {"claude.md", "skill.md", "memory.md", "readme.md", "agents.md"}
+USER_TAIL_BYTES = 400000
+REMINDER = re.compile(r"(?s)<system-reminder>.*?</system-reminder>")
+
+
+def _unquoted(text):
+    """The reply without fenced code, blockquotes or double-quoted words; offsets unchanged."""
+    s = _strip_fences(text)
+    return _blank_spans(s, [m.span() for rx in (BLOCKQUOTE, QUOTED) for m in rx.finditer(s)])
+
+
+def _last_user_messages(path, n=3):
+    """The last `n` things the user typed, from the transcript's tail. Tool results never count."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - USER_TAIL_BYTES))
+            lines = f.read().decode("utf-8", "replace").split("\n")
+    except (OSError, TypeError, ValueError):
+        return []
+    out = []
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "user" or e.get("isMeta"):
+            continue
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            content = "\n".join(str(b.get("text") or "") for b in content
+                                if isinstance(b, dict) and b.get("type") == "text")
+        if isinstance(content, str):
+            content = REMINDER.sub(" ", content).strip()
+            if content:
+                out.append(content)
+                if len(out) >= n:
+                    break
+    return out
+
+
+def estimate_findings(text, transcript_path=None):
+    """[the estimate as written] for developer-time estimates nobody asked for."""
+    s = _unquoted(text or "")
+    s = _blank_spans(s, [m.span() for m in INLINE_CODE.finditer(s)])
+    hits = [m.group().strip() for m in ESTIMATE.finditer(s)]
+    if hits and any(ASKED_FOR_IT.search(t) for t in _last_user_messages(transcript_path)):
+        return []
+    return hits
+
+
+def _base(name):
+    return re.split(r"[\\/]", name.rstrip(".:"))[-1].lower()
+
+
+def unlinked_file_findings(text):
+    """[file name] for each document named with no link and no absolute path anywhere."""
+    s = _unquoted(text or "")
+    s = _blank_spans(s, [m.span() for m in COMMAND_SPAN.finditer(s)])
+    reachable = set()
+    links = list(MD_LINK.finditer(s))
+    for m in links:
+        reachable.update(_base(n) for n in DOC_NAME.findall(m.group()))
+        reachable.add(_base(m.group("target").split("?")[0].split("#")[0]))
+    s = _blank_spans(s, [m.span() for m in links])
+    urls = list(BARE_URL.finditer(s))
+    for m in urls:
+        reachable.add(_base(m.group().strip("<>").split("?")[0].split("#")[0]))
+    s = _blank_spans(s, [m.span() for m in urls])
+    bare = []
+    for m in DOC_NAME.finditer(s):
+        name = m.group().lstrip("*_:")
+        if ABSOLUTE.search(name) or WEB_ADDRESS.search(name):
+            reachable.add(_base(name))
+        elif any(c in name for c in "<>*{}$") or name.startswith("."
+                 ) and "/" not in name and "\\" not in name:
+            continue                            # a pattern or a bare extension, not a file
+        elif _base(name) not in GENERIC_NAMES:
+            bare.append(name)
+    return list(dict.fromkeys(n for n in bare if _base(n) not in reachable))
+
+
+FILE_HOOK = "stop_check_unlinked_file"
+
+
+def file_check_mode():
+    try:
+        import hook_mode
+        return hook_mode.mode(FILE_HOOK, default="warn")
+    except Exception:
+        return "warn"
+
+
+def report_habits(estimates, files):
+    lines = []
+    if estimates:
+        lines.append("STOP BLOCKED - an estimate in developer time that the human did not ask for:")
+        lines += ["    %s" % e for e in estimates[:5]]
+        lines.append("Give it in the human's wall-clock time on the task, plus your own minutes only")
+        lines.append("when they change those plans.\n")
+    if files:
+        lines.append("STOP BLOCKED - named with no link and no absolute path:")
+        lines += ["    %s" % f for f in files[:8]]
+        lines.append("Put a clickable link, or a local file's absolute path, where you name it.\n")
+    return "\n".join(lines)
+
+
 def report(bad, orch):
     lines = ["STOP BLOCKED - %d OrchDoc pointer%s in your reply %s not a Reader link.\n"
              % (len(bad), "" if len(bad) == 1 else "s", "is" if len(bad) == 1 else "are"),
@@ -882,6 +1035,9 @@ def report(bad, orch):
                  % orch)
     lines.append("If a title is not the entry you meant, do not paste that link: write the entry")
     lines.append("you meant, as o<N>:<id> when it is another group's, and link that entry.")
+    if any(OWNER_MISSING in was for was, _n, _o, _t in bad):
+        lines.append("Another group's entry needs its owner in the link text, [o912:Q9999](...), or it")
+        lines.append("reads as an entry of whichever group the sentence names.")
     lines.append("Every `orchdoc.py add` and `plate` run prints these links; paste them rather")
     lines.append("than writing ids by hand. Ids in fenced or inline code are not checked.")
     if any("#rule/" in new for _w, new, _o, _n in bad):
@@ -956,12 +1112,24 @@ def main():
             sys.stderr.write("[reader-links] landing check skipped: %s: %s\n"
                              % (type(exc).__name__, exc))
             ubad = []
+        try:
+            ebad = estimate_findings(text, payload.get("transcript_path"))
+            fmode = file_check_mode()
+            fbad = unlinked_file_findings(text) if fmode != "off" else []
+            if fbad and fmode == "warn":
+                bounded_exit(FILE_HOOK, payload, text, 2, report_habits([], fbad), "warn")
+                fbad = []
+        except Exception as exc:                 # a broken habit check skips only itself
+            sys.stderr.write("[reader-links] reply-habit check skipped: %s: %s\n"
+                             % (type(exc).__name__, exc))
+            ebad, fbad = [], []
         message = "\n".join(m for m in (report(bad, orch) if bad else "",
                                         report_unlanded(ubad) if ubad else "",
                                         report_scripts(sbad) if sbad else "",
                                         report_names(nbad) if nbad else "",
-                                        report_pre_labels(pbad) if pbad else "") if m)
-        bad = bad + ubad + sbad + nbad + pbad
+                                        report_pre_labels(pbad) if pbad else "",
+                                        report_habits(ebad, fbad)) if m)
+        bad = bad + ubad + sbad + nbad + pbad + ebad + fbad
     except Exception as exc:                     # fail OPEN, and say so
         sys.stderr.write("[reader-links] check skipped: %s: %s\n" % (type(exc).__name__, exc))
         return 0

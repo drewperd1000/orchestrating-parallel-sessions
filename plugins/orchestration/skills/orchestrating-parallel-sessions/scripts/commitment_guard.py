@@ -645,7 +645,11 @@ true
 def hook_body(script):
     """The commit-msg hook text for `script`.
     """
-    from orchdoc_precommit import VERDICT_FIRST   # lazy: the hook run itself never needs it
+    try:
+        from orchdoc_precommit import VERDICT_FIRST   # lazy: the hook run itself never needs it
+    except ImportError:
+        raise SystemExit("commitment_guard --install needs orchdoc_precommit.py beside it. "
+                         "Nothing was installed.")
     return HOOK_BODY % (VERDICT_FIRST.rstrip("\n"), script, REFUSE)
 
 

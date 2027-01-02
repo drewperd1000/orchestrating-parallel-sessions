@@ -5,13 +5,14 @@ A click runs `orchdoc.py resolve --queue-landing --json` (no model call anywhere
 same edit `resolve` makes (`orchdoc.apply_resolve`), and the Reader's landing queue lands it, as
 it lands a note. This module is the part the Reader and the queue share:
 
-THE ENTRY LEAVES THE LIVE SECTION, as `orchdoc.py archive` would move it. A terminal entry left
+FOR DONE AND SUPERSEDED, THE ENTRY LEAVES THE LIVE SECTION, as `orchdoc.py archive` would move it. A terminal entry left
 in §2 or §3 is E-DONEINACTIVE, which blocks the next `check`; `commit` runs `archive` on the
 owner's own landing, but the Reader's landing does not, so the same move is made here, with the
 generated plate and index brought up to date as `archive` does. An entry with an unfinished
 sub-item stays where it is (the rule, the same hold `archive` applies).
 """
 import difflib
+import hashlib
 import os
 import re
 from datetime import datetime
@@ -19,9 +20,12 @@ from datetime import datetime
 import orchdoc
 
 #: What each button writes. The vocabulary is orchdoc.VALID_STATUS; terminal ones are
-#: orchdoc.TERMINAL_STATUS.
-STATUS_FOR = {"done": "DONE", "superseded": "SUPERSEDED"}
-LABEL_FOR = {"done": "Done", "superseded": "Superseded"}
+#: orchdoc.TERMINAL_STATUS. "defer" and "back" are not closures (see `_park`).
+STATUS_FOR = {"done": "DONE", "superseded": "SUPERSEDED", "defer": "DEFERRED", "back": "OPEN"}
+LABEL_FOR = {"done": "Done", "superseded": "Superseded", "defer": "Defer", "back": "Bring back"}
+#: The field `_park` writes for each of its two statuses, and the words that open its value.
+PARK_LINE = {"DEFERRED": ("**Deferred:**", "by the human in the OrchDoc Reader"),
+             "OPEN": ("**Brought back:**", "by the human in the OrchDoc Reader")}
 #: The entry kinds that get the buttons: decisions, questions, to-dos and work items.
 KINDS = ("D", "Q", "T", "W")
 #: Statuses of an entry that is still open. Anything else (a terminal status, or a finding's
@@ -42,6 +46,13 @@ def offer(it):
     return (it.get("status") or "").upper() in OFFER_STATUS
 
 
+def choices(it):
+    """The status buttons an offered entry gets, in order: Defer, or Bring back when it is
+    already deferred, after Done and Superseded."""
+    third = "back" if (it.get("status") or "").upper() == STATUS_FOR["defer"] else "defer"
+    return ("done", "superseded", third)
+
+
 def clean_reason(reason):
     """The reason as one short plain line, or ''."""
     if not isinstance(reason, str):
@@ -53,6 +64,11 @@ def ruling_text(choice, reason="", now=None):
     """The line a mark writes: who marked it, the time and the reason. The time is this
     computer's local time, never UTC."""
     now = now or datetime.now()
+    if choice in ("defer", "back"):
+        text = "%s on %s at %s." % (PARK_LINE[STATUS_FOR[choice]][1],
+                                       now.strftime("%Y-%m-%d"), now.strftime("%H:%M"))
+        reason = clean_reason(reason)
+        return text + (" " + reason if reason else "")
     text = "Marked %s by the human in the OrchDoc Reader at %s." % (LABEL_FOR[choice],
                                                                    now.strftime("%H:%M"))
     reason = clean_reason(reason)
@@ -198,11 +214,11 @@ def _regen_derived(old_lines, new_lines):
 
 
 def apply_status(lines, op):
-    """One Done / Superseded change, or its undo, made on `lines` (changed in place).
+    """One Done / Superseded / Defer / Bring back change, or its undo, made on `lines` (changed in place).
     -> None, or why it could not be made.
 
     Do:   op = {"act": "status", "eid", "status", "ruling", "depends", "stamp", "who"}
-    Undo: op = {"act": "status", "eid", "undo": {"hunks", "moved", "num", "prev"}}
+    Undo: op = {"act": "status", "eid", "undo": {"hunks", "sum", "moved", "num", "prev"}}
     """
     eid = op.get("eid")
     old = list(lines)
@@ -220,6 +236,8 @@ def apply_status(lines, op):
 
 def _do(lines, eid, op):
     status, stamp = op.get("status"), op.get("stamp")
+    if (status or "").upper() in PARK_LINE:
+        return _park(lines, eid, op)
     e = _find(lines, eid)
     if e is None:
         return "%s is not an entry here" % eid
@@ -260,6 +278,51 @@ def _do(lines, eid, op):
     return orchdoc._move_to_completed(lines, eid, status, "", allow_open=(close == "override"))
 
 
+def _park(lines, eid, op):
+    """Defer (status DEFERRED) or Bring back (status OPEN): the Status value, the heading marker
+    and one line saying who and when. The entry does not move and no box is read or ticked."""
+    status = (op.get("status") or "").upper()
+    field = PARK_LINE[status][0]
+    ruling = orchdoc.sanitize_body(op.get("ruling") or "")
+    e = _find(lines, eid)
+    if e is None:
+        return "%s is not an entry here" % eid
+    cur = (orchdoc.status_of(e["body"]) or "").upper()
+    note = "%s %s" % (field, ruling)
+    if cur == status and note in e["body"].split("\n"):
+        return None                           # the same click landed before: nothing to do
+    if e.get("archived") or cur in orchdoc.TERMINAL_STATUS:
+        return "%s is already %s here, so it was not changed" % (eid, cur or "closed")
+    if status == STATUS_FOR["defer"] and cur == status:
+        return "%s is already DEFERRED here, so it was not changed" % eid
+    if status == STATUS_FOR["back"] and cur != STATUS_FOR["defer"]:
+        return "%s is not deferred here (it is %s), so it was not changed" % (eid, cur or "unset")
+    s, t = e["line"] - 1, orchdoc._entry_end(e)
+    at = next((i for i in range(s + 1, t) if orchdoc.STATUS_RE.search(lines[i])), None)
+    if at is None:
+        return "%s has no Status line" % eid
+    m = orchdoc.STATUS_RE.search(lines[at])
+    lines[at] = lines[at][:m.start(1)] + status + lines[at][m.end(1):]
+    marks = "|".join(re.escape(v) for v in set(orchdoc.STATUS_MARKER.values()))
+    bare = re.sub(r"^(#+)\s*(?:%s)?\s*" % marks, r"\1 ", lines[s]).rstrip()
+    hashes, _, rest = bare.partition(" ")
+    lines[s] = "%s %s %s" % (hashes, orchdoc.STATUS_MARKER[status], rest.strip())
+    # One such line per entry: an earlier one this button wrote is replaced where it stands.
+    old = [i for i in range(s + 1, t)
+           if any(lines[i].startswith("%s %s" % pair) for pair in PARK_LINE.values())]
+    if old:
+        lines[old[0]] = note
+        for i in reversed(old[1:]):
+            del lines[i]
+        return None
+    end = at + 1                              # after the field lines that follow Status
+    while end < t and lines[end].strip() and not lines[end].lstrip().startswith(("-", "#", "`")):
+        end += 1
+    # A blank line after it too, when text follows at once: a box or paragraph would run into it.
+    lines[end:end] = ["", note] + ([""] if end < t and lines[end].strip() else [])
+    return None
+
+
 FINISH_TAG = " (ticked by the human at close, %s)"
 OVERRIDE_FIELD = "**Override:**"
 BOX_QUOTE_MAX = 300
@@ -285,6 +348,8 @@ def blocking_boxes(lines, eid, status):
     """The text of each box that would refuse the human's Done / Superseded on `eid`, after the
     ticks `_do` makes first (a question's reply box, a to-do's legacy DONE notes). [] when the
     entry is not live here or nothing would block it. `lines` is not changed."""
+    if (status or "").upper() not in orchdoc.TERMINAL_STATUS:
+        return []                             # Defer and Bring back are never refused for boxes
     work = list(lines)
     e = _find(work, eid, live_only=True)
     if e is None or (orchdoc.status_of(e["body"]) or "").upper() in orchdoc.TERMINAL_STATUS:
@@ -331,6 +396,54 @@ def _drop_empty_section(lines, name):
         lines.insert(span[0], "")
 
 
+NEAR_CHARS = 80
+
+
+def _checksum(blk):
+    return hashlib.sha256("\n".join(blk).encode("utf-8", "replace")).hexdigest()
+
+
+def _runs(blk, new):
+    return [i for i in range(len(blk) - len(new) + 1) if blk[i:i + len(new)] == new]
+
+
+def _near(rows, skip):
+    """The first line of `rows` with text, cut short, passing over any line in `skip` (the changed
+    lines themselves cannot tell two copies apart), or ''."""
+    return next((x.strip()[:NEAR_CHARS] for x in rows if x.strip() and x not in skip), "")
+
+
+def _seen(blk, new):
+    """How often each line of `new` that has text stands in `blk`. Per line, not per run: a box
+    directly under the new Resolved line is one change with it, and that run stays the only one
+    when the box is removed and the next box moves up into its place."""
+    return [blk.count(x) for x in new if x.strip()]
+
+
+def _hunk_at(blk, h, unedited):
+    """Where hunk `h`'s new lines stand in `blk`, or None when they are gone or cannot be told
+    from an identical run."""
+    new, at = list(h["new"]), h.get("at")
+    hits = _runs(blk, new) if new else []
+    if not hits:
+        return None
+    if unedited and at in hits:
+        return at                             # the entry is exactly as the click left it
+    if not any(x.strip() for x in new):
+        return min(hits, key=lambda i: abs(i - (at or 0)))   # blank lines: only spacing
+    if "seen" not in h:
+        return hits[0] if len(hits) == 1 else None
+    if len(hits) != h["count"] or _seen(blk, new) != h["seen"]:
+        return None
+    above, below = h.get("before"), h.get("after")
+    if len(hits) == 1 and not (above and below):
+        return hits[0]                        # the heading, or the end of the entry
+    score = {i: int(bool(above) and _near(blk[:i][::-1], new) == above)
+             + int(bool(below) and _near(blk[i + len(new):], new) == below) for i in hits}
+    mine = hits[h["nth"]]
+    return mine if score[mine] and score[mine] == max(score.values()) else None
+
+
 def _undo(lines, eid, u):
     e = _find(lines, eid)
     if e is None:
@@ -338,10 +451,11 @@ def _undo(lines, eid, u):
     s, t, blk = _block(lines, e)
     tail = len(blk) - len(_strip_tail(blk))
     blk = _strip_tail(blk)
-    for h in u.get("hunks") or ():
+    unedited = u.get("sum") == _checksum(blk)
+    for h in u.get("hunks") or ():            # top to bottom, so the lines above are already back
         new, oldl = list(h["new"]), list(h["old"])
-        at = next((i for i in range(len(blk) - len(new) + 1) if blk[i:i + len(new)] == new), None)
-        if at is None or not new:
+        at = _hunk_at(blk, h, unedited)
+        if at is None:
             return ("%s was edited after it was marked, so the mark cannot be taken back "
                     "automatically" % eid)
         blk[at:at + len(new)] = oldl
@@ -379,8 +493,12 @@ def make_undo(pre_lines, post_lines, eid):
             continue
         if j1 == j2:
             return None                   # a pure deletion has no place to be put back
-        hunks.append({"old": a[i1:i2], "new": b[j1:j2]})
-    undo = {"hunks": hunks, "moved": bool(e1.get("archived")),
+        new = b[j1:j2]
+        runs = _runs(a[:i1] + b[j1:], new)    # the entry as Undo sees it when it comes to this change
+        hunks.append({"old": a[i1:i2], "new": new, "at": i1, "seen": _seen(a[:i1] + b[j1:], new),
+                      "count": len(runs), "nth": runs.index(i1),
+                      "before": _near(a[:i1][::-1], new), "after": _near(b[j2:], new)})
+    undo = {"hunks": hunks, "sum": _checksum(b), "moved": bool(e1.get("archived")),
             "num": _section_num(pre_lines, e0),
             "prev": (orchdoc.status_of(e0["body"]) or "").upper()}
     name = orchdoc.WITHDRAWN_INTO

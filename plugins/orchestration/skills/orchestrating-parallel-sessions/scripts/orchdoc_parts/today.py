@@ -475,7 +475,7 @@ def _tick_box_for_reader(args, doc):
         _job = _queue_job(args, doc, message, _removed,
                           {"op": "today", "nid": None, "today": op}, _new, pre=raw)
         try:
-            write_doc(doc, _new)
+            write_for_reader(doc, _new)
         except BaseException:
             _drop_job(_job, doc)
             raise
@@ -576,7 +576,7 @@ def today_change_words(op):
                                             else "")
     if act == "status":
         if op.get("undo"):
-            return "undo the Done / Superseded of %s" % eid
+            return "undo the status change of %s" % eid
         return "mark %s %s (stamp %s)" % (eid, op.get("status") or "?", op.get("stamp") or "none")
     if act == "priority":
         return "set the priority of %s to %s" % (eid, op.get("choice") or "?")
@@ -726,7 +726,7 @@ def cmd_today(args):
             [l for l in pre if l.strip() and l not in _new_set],
             {"op": "today", "nid": None, "today": op}, _new, pre=raw)
         try:
-            write_doc(doc, _new)
+            write_for_reader(doc, _new)
         except BaseException:
             _drop_job(_job, doc)
             raise
@@ -839,7 +839,7 @@ def cmd_instruct(args):
         _job = _queue_job(args, doc, "Instruction %s on %s (%s)" % (
             eid, doc.name, sanitize_field(who, 40)), [], _op, _new, pre=raw)
         try:
-            write_doc(doc, _new)
+            write_for_reader(doc, _new)
         except BaseException:
             _drop_job(_job, doc)
             raise

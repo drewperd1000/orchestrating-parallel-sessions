@@ -17,6 +17,7 @@ over-reaches as soon as a second place uses that name. Two examples:
 """
 import argparse
 import collections
+import contextlib
 import os
 import pathlib
 import re

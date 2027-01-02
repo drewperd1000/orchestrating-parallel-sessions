@@ -43,8 +43,12 @@ HOME = pathlib.Path(os.path.expanduser("~"))
 
 def git(*a):
     r = subprocess.run(["git", "-C", str(WS)] + list(a), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
                        creationflags=flags())
     return r.stdout.strip()
+
+
+_MAIN_CHECKOUT = {}     # what git was asked -> its answer, for this process
 
 
 def main_checkout():
@@ -55,16 +59,22 @@ def main_checkout():
     the answer does not depend on the caller's cwd.
     """
     here = pathlib.Path(__file__).resolve().parent
+    key = (str(here), os.environ.get("GIT_DIR"), os.environ.get("GIT_COMMON_DIR"))
+    kept = _MAIN_CHECKOUT.get(key)
+    if kept is not None and (kept / ".shared" / "scripts").is_dir():
+        return kept
     fallback = here.parent.parent                      # .shared/scripts -> .shared -> ws
     try:
         r = subprocess.run(["git", "-C", str(here), "rev-parse", "--git-common-dir"],
-                           capture_output=True, text=True, creationflags=flags())
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", creationflags=flags())
         if r.returncode == 0 and r.stdout.strip():
             common = pathlib.Path(r.stdout.strip())
             if not common.is_absolute():
                 common = (here / common).resolve()
             root = common.parent
             if (root / ".shared" / "scripts").is_dir():
+                _MAIN_CHECKOUT[key] = root
                 return root
     except Exception:
         pass

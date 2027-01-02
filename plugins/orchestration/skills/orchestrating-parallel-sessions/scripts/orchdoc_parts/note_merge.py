@@ -161,16 +161,18 @@ def _notes_on_past_versions(rel, commit, pairs, depth=80):
     return found
 
 
-def merge_canonical_notes(canon_txt, mine_txt, landed_before=frozenset(), moved_txt=""):
+def merge_canonical_notes(canon_txt, mine_txt, landed_before=frozenset(), moved_txt="", held=()):
     """B1: every note on the canonical copy must be in the copy about to land. -> (text, changes, refusals)
     """
-    canon_notes = parse_notes(canon_txt)
+    canon_notes = [n for n in parse_notes(canon_txt) if n["nid"] not in held]
     if not canon_notes:
         return None, [], []
     mine_by = defaultdict(list)
     for n in parse_notes(mine_txt):
         mine_by[n["nid"]].append(n)
-    moved_nids = {n["nid"] for n in parse_notes(moved_txt)} if moved_txt else set()
+    moved = {(n["nid"], n["text"]) for n in parse_notes(moved_txt)} if moved_txt else set()
+    moved_nids = {nid for nid, _text in moved}
+    shared = {nid for nid, c in Counter(n["nid"] for n in canon_notes).items() if c > 1}
     canon_lines = canon_txt.split("\n")
     lines = mine_txt.split("\n")
     c_entries = parse_entries(canon_lines)[0]
@@ -179,12 +181,19 @@ def merge_canonical_notes(canon_txt, mine_txt, landed_before=frozenset(), moved_
     refusals, missing, replace = [], [], []
     for k, cn in enumerate(canon_notes):
         hits = mine_by.get(cn["nid"], [])
-        if not hits and cn["nid"] in moved_nids:
+        if (cn["nid"], cn["text"]) in moved and not any(h["text"] == cn["text"] for h in hits):
             continue                     # kept in the archive file with its moved entry
+        if not hits and cn["nid"] in moved_nids and cn["nid"] not in shared:
+            continue                     # the same, with its text changed since
         if not hits:
             missing.append(k)
             continue
         same = [h for h in hits if h["text"] == cn["text"]]
+        if not same and cn["nid"] in shared and all(
+                any(c["nid"] == h["nid"] and c["text"] == h["text"] for c in canon_notes)
+                for h in hits):
+            missing.append(k)            # the copy holds only the other note of this id
+            continue
         if not same:
             h = hits[0]
             if (cn["nid"], h["text"]) in landed_before:
@@ -264,6 +273,74 @@ def _b1_refusal_lines(refusals, ref, doc):
 
 _B1_GATED = {}
 _B1_LANDS = {}
+_B1_DISK = {}
+
+
+def _queued_note_ids(doc):
+    """Ids of the notes this copy holds a queued Reader change for. Empty when none can be read."""
+    try:
+        return set(n for n in ((j.get("op") or {}).get("nid") for _p, j, _r in _jobs_for(doc))
+                   if n)
+    except Exception:
+        return set()
+
+
+def _notes_deleted_on_ref(rel, ref, doc, canon, texts, held):
+    """Note lines of `texts` that a landing on `ref` deleted, as `note_without_ack` prints them."""
+    have = set(n["nid"] for n in parse_notes(canon))
+    _rc, cold, _ = git(["show", "%s:%s" % (ref, cold_rel(doc))])
+    if _rc == 0:
+        have |= set(n["nid"] for n in parse_notes(cold))     # moved with its entry, not deleted
+    cand = {}
+    for t in texts:
+        lines = t.split("\n")
+        for n in parse_notes(t):
+            if n["nid"] not in have and n["nid"] not in held:
+                cand[note_without_ack(lines[n["line"] - 1]).rstrip()] = n["nid"]
+    if not cand:
+        return set()
+    rc, out, _ = git(["log", "--format=%s", "--fixed-strings", "--grep=Deleted ", ref, "--", rel])
+    gone = set()
+    for s in (out.split("\n") if rc == 0 else ()):
+        m = re.match(r"Deleted (\S+) on (\S+)", s)
+        if m and m.group(2) == doc.name:
+            gone.add(m.group(1))
+    left = set(l for l, nid in cand.items() if nid in gone)
+    found = set()
+    for text in (_past_versions(rel, ref) if left else ()):
+        hit = set(l for l in left if l in text
+                  or any(note_without_ack(x).rstrip() == l for x in text.split("\n")
+                         if NOTE_MARK in x and NOTE_LINE_RE.match(x)))
+        found |= hit
+        left -= hit
+        if not left:
+            break
+    return found
+
+
+def _merged_for_landing(canon, text, past, moved_txt, drop, held=()):
+    """`merge_canonical_notes` on `text` once the notes in `drop` are out of it."""
+    kept = _without_note_lines(text, drop)
+    new, changes, refusals = merge_canonical_notes(canon, kept, past, moved_txt=moved_txt,
+                                                   **({"held": held} if held else {}))
+    if new is None and not refusals and kept != text:
+        new = kept
+    return new, changes, refusals
+
+
+def _without_note_lines(text, drop):
+    """`text` without the notes whose line is in `drop` (see `_notes_deleted_on_ref`), each taken
+    out as `note --delete` takes one out."""
+    if not drop:
+        return text
+    lines = text.split("\n")
+    at = [n["line"] - 1 for n in parse_notes(text)
+          if note_without_ack(lines[n["line"] - 1]).rstrip() in drop]
+    for i in reversed(at):
+        del lines[i]
+        if 0 < i < len(lines) and not lines[i].strip() and not lines[i - 1].strip():
+            del lines[i]
+    return "\n".join(lines)
 
 
 def _merge_notes_before_landing(doc, rel, ref, dry_run=False):
@@ -287,10 +364,16 @@ def _merge_notes_before_landing(doc, rel, ref, dry_run=False):
         print("  [REFUSE] B1 - could not read %s (%s)." % (doc.name, ex))
         return False, None
     _mv = cold_text(doc)
-    _n, _c, pre = merge_canonical_notes(canon, first, moved_txt=_mv)
-    pairs = [(r["nid"], r["mine"]) for r in pre if r["kind"] == "unlanded"]
     gated = None if dry_run else _B1_GATED.pop(_dry_key(doc), None)
-    if gated is not None and gated != first:
+    # The queued changes stay as they are in the FILE. Only a landing whose text is held apart
+    # from the file (`gated`) can do that and still land the ref's side of those notes.
+    queued = _queued_note_ids(doc)
+    held = queued if gated is not None else set()
+    drop = _notes_deleted_on_ref(rel, ref, doc, canon, [t for t in (first, gated) if t], queued)
+    _kw = {"held": held} if held else {}      # as the tests' stand-ins take it
+    _n, _c, pre = merge_canonical_notes(canon, first, moved_txt=_mv, **_kw)
+    pairs = [(r["nid"], r["mine"]) for r in pre if r["kind"] == "unlanded"]
+    if gated is not None and (held or gated != first):
         _n, _c, pre_g = merge_canonical_notes(canon, gated, moved_txt=_mv)
         pairs += [p for p in ((r["nid"], r["mine"]) for r in pre_g if r["kind"] == "unlanded")
                   if p not in pairs]
@@ -298,17 +381,22 @@ def _merge_notes_before_landing(doc, rel, ref, dry_run=False):
     try:
         with _lock(doc):
             mine = doc.read_text(encoding="utf-8")
-            new, changes, refusals = merge_canonical_notes(canon, mine, past, moved_txt=_mv)
-            if gated is not None and gated != mine:
-                new_g, changes, refusals_g = merge_canonical_notes(canon, gated, past,
-                                                                   moved_txt=_mv)
+            if gated is not None:
+                held = _queued_note_ids(doc)        # again: a save takes this lock to queue
+            new, changes, refusals = _merged_for_landing(canon, mine, past, _mv, drop, held)
+            if gated is not None and (held or gated != mine):
+                new_g, changes, refusals_g = _merged_for_landing(canon, gated, past, _mv, drop)
                 refusals = list(refusals) + [r for r in refusals_g if r not in refusals]
             else:
                 new_g = new
             if gated is not None and not refusals:
                 _B1_LANDS[_dry_key(doc)] = new_g if new_g is not None else gated
+                if held and gated == mine:
+                    _B1_DISK[_dry_key(doc)] = new if new is not None else mine
             if not refusals and new is not None and not dry_run:
-                write_doc(doc, new, expect=mine)
+                # A note replaced by main's text of it, or deleted on main, is meant to go.
+                write_doc(doc, new, expect=mine,
+                          removes=[l for l in mine.split("\n") if NOTE_LINE_RE.match(l)])
     except DocPathError as ex:
         print("  [REFUSE] B1 - %s changed while its notes were being merged, so nothing was"
               % doc.name)
@@ -327,6 +415,10 @@ def _merge_notes_before_landing(doc, rel, ref, dry_run=False):
         except Exception:
             pass
         return False, None
+    if drop:
+        print("  [dropped] note(s) %s: deleted on %s since your copy was taken, so your copy no"
+              % (", ".join(n["nid"] for n in parse_notes("\n".join(sorted(drop)))), label))
+        print("            longer holds them either")
     for nid, eid, what in changes:
         if what == "ack":
             print("  [merged] the ack on note %s from %s - your copy had the note without it"
@@ -766,6 +858,13 @@ def _lines_lost(before, after, allowed=()):
                      and note_without_ack(l) in out_norm)]
 
 
+def _lines_once_on_ref(rel, commit, lines):
+    """True when one of `lines`, notes aside, was in a past version of `rel` at `commit`."""
+    left = set(l for l in lines if not (NOTE_MARK in l and NOTE_LINE_RE.match(l)))
+    return bool(left) and any(not left.isdisjoint(t.split("\n"))
+                              for t in _past_versions(rel, commit))
+
+
 def _hash_text(text, rel):
     """`git hash-object -w` for text that is not a file on disk. -> (rc, blob, err).
 
@@ -793,8 +892,32 @@ def _apply_note_fixes(text, fixes):
     return text
 
 
+def _keep_base(text, doc):
+    """-> `text`'s blob id, stored or not.
+    """
+    try:
+        _hash_text(text, os.path.relpath(str(doc), str(PROJECTS)).replace("\\", "/"))
+    except Exception:
+        pass                    # the refresh is then refused, as before
+    return _text_blob(text)
+
+
+def _base_but_for_notes(base, rel, commit):
+    """A base that is exactly a version is `_version_blobs`' to answer. False when the blob was not
+    stored."""
+    rc, text, _ = git(["cat-file", "blob", base])
+    if rc != 0 or not text:
+        return False
+    bare = _without_notes(text)
+    for v in _past_versions(rel, commit):
+        if _without_notes(v) == bare:       # stop here: 80 versions of a big doc take seconds
+            return v.rstrip() != text.rstrip()
+    return False
+
+
 def _a2_refusal(cur, landed, rel, commit, chain_base=None):
-    chain_ok = bool(chain_base) and chain_base in _version_blobs(rel, commit)
+    chain_ok = bool(chain_base) and (chain_base in _version_blobs(rel, commit)
+                                     or _base_but_for_notes(chain_base, rel, commit))
     l_by = defaultdict(list)
     for n in parse_notes(landed):
         l_by[n["nid"]].append(n)
@@ -859,7 +982,7 @@ def _refresh_disk_after_landing(doc, rel, landed, commit, fixes=(), only_if=None
                 cur = _rename_entry(cur, old, new, head)
             cur = _apply_note_fixes(cur, fixes)
             if cur != disk:
-                write_doc(doc, cur, expect=disk)
+                write_for_reader(doc, cur, expect=disk)
             base = None
             if chain is not None:
                 try:
@@ -886,7 +1009,9 @@ def _refresh_disk_after_landing(doc, rel, landed, commit, fixes=(), only_if=None
         if why:
             return False, why
         with _lock(doc):
-            write_doc(doc, landed if landed.endswith("\n") else landed + "\n", expect=cur)
+            # removes=True: `_a2_refusal` has just shown that this loses nothing.
+            write_doc(doc, landed if landed.endswith("\n") else landed + "\n", expect=cur,
+                      removes=True)
         return True, ""
     except DocPathError as ex:
         return False, "this computer's copy changed while it was being refreshed (%s)" % ex
@@ -914,20 +1039,12 @@ def _cmd_note_list(args, doc):
                     _note_fail(args, "no entry with id %s in %s" % (args.id, d.name))
                     return 1
                 continue
-            lo = match[0]["line"]
-            hi = lo + len(match[0]["body"].splitlines())
-            notes = [n for n in notes if lo <= n["line"] < hi]
 
-        # name the ENTRY each note sits in, so a reader link is printable
         for n in notes:
             n["doc"] = d.name
-            n["entry"] = ""
-            for e in entries:
-                lo = e["line"]
-                hi = lo + len(e["body"].splitlines())
-                if lo <= n["line"] < hi:
-                    n["entry"] = e["id"]
-                    break
+            n["entry"] = _note_entry_id(n, entries) or ""
+        if args.id:
+            notes = [n for n in notes if n["entry"] == args.id]
 
         if unseen_only:
             notes = [n for n in notes if not n.get("ack")]
@@ -977,7 +1094,7 @@ def _undo_unlanded_delete(doc, op, built):
         return False
     try:
         with _lock(doc):
-            write_doc(doc, op["pre"], expect=op["post"])
+            write_for_reader(doc, op["pre"], expect=op["post"])
     except (DocPathError, OSError, SystemExit):
         return False
     op["restored"] = True
@@ -1053,9 +1170,19 @@ def _land_fetch_args():
     return args + ([remote, branch] if remote and branch else ["origin"])
 
 
+def push_refusal_reason(err):
+    lines = [l.strip() for l in (err or "").splitlines() if l.strip()]
+    if not lines:
+        return "no reason"
+    said = ([l for l in lines if "BLOCKED" in l or "REFUSED" in l]
+            or [l for l in lines if l.startswith("! [")]
+            or [l for l in lines if not l.startswith(("error:", "hint:", "To ", "remote:"))])
+    return (said[0] if said else lines[-1])[:160]
+
+
 def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=None, avoid=(),
               skip=(), refresh_if=None, rebuild=False, chain=None, caller=None,
-              stale_check=True):
+              stale_check=True, onto=None, push=True, was_built=None):
     """Put the human's note on the canonical ref. -> (ok, detail).
 
     `op` is what `cmd_note` did: {"op": "add"|"edit"|"delete", "nid", "line", "prev", "entry"}.
@@ -1091,12 +1218,15 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
     last = "no attempt was made"
     for attempt in range(1, 4):
         message = message0
-        rc, _, err = g(_land_fetch_args(), timeout=LAND_NET_TIMEOUT)
-        if rc != 0:
-            return False, "could not fetch origin (%s)" % (err[:120] or "no reason given")
-        rc, pinned, err = g(["rev-parse", "--verify", "%s^{commit}" % CANONICAL_REF])
-        if rc != 0 or not pinned:
-            return False, "could not resolve %s" % CANONICAL_REF
+        if onto:
+            pinned = onto
+        else:
+            rc, _, err = g(_land_fetch_args(), timeout=LAND_NET_TIMEOUT)
+            if rc != 0:
+                return False, "could not fetch origin (%s)" % (err[:120] or "no reason given")
+            rc, pinned, err = g(["rev-parse", "--verify", "%s^{commit}" % CANONICAL_REF])
+            if rc != 0 or not pinned:
+                return False, "could not resolve %s" % CANONICAL_REF
         # An older copy of this file WARNS and lands: see `_refuse_if_tool_is_stale`.
         _stale = _refuse_if_tool_is_stale(pinned) if attempt == 1 and stale_check else None
         if _stale:
@@ -1110,6 +1240,52 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
             return False, "could not read %s:%s (%s)" % (
                 CANONICAL_REF, rel, _p.stderr.decode("utf-8", "replace").strip()[:100])
         canon = _p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+        built, fixes, efixes, landed_text = None, [], [], canon
+
+        def _refresh(commit_sha, detail):
+            try:
+                ok, why = _refresh_disk_after_landing(
+                    doc, rel, landed_text, commit_sha, () if before_push else fixes,
+                    only_if=refresh_if() if refresh_if else None,
+                    chain=None if (op or {}).get("stuck") else chain,
+                    efixes=() if before_push else efixes)
+            except (Exception, SystemExit) as ex:
+                # SystemExit too: `_lock` raises it when the doc stays locked, and the note is
+                # on the ref by now, so that must read as "landed, not refreshed".
+                ok, why = False, "the refresh raised %s" % type(ex).__name__
+            detail += _follow_after_note(rel, commit_sha)
+            if ok:
+                return True, detail
+            return True, ("%s - this computer's copy was NOT refreshed to match, because %s"
+                          % (detail, why))
+
+        # Already there word for word (a retry, or a note an orchestrator's landing merged in):
+        # that is landed, not a failure to build a commit.
+        def _with_notes(detail):
+            if built and (built["carried"] or built["skipped"] or built.get("entries")):
+                bits = []
+                for old_e, new_e, _h0, _h1 in built.get("entries") or ():
+                    bits.append("landed as %s, because %s already names a different entry on %s"
+                                % (new_e, old_e, CANONICAL_REF))
+                if built["carried"]:
+                    bits.append("also landed %s, stuck on this computer until now"
+                                % ", ".join(built["carried"]))
+                if built["skipped"]:
+                    bits.append("not landed: %s" % "; ".join(built["skipped"]))
+                detail += " (" + "; ".join(bits) + ")"
+            return detail
+
+        def _done(commit_sha, detail, new):
+            """The change is in `commit_sha`.
+            """
+            if push:
+                return _refresh(commit_sha, detail)
+            op["staged"] = {"commit": commit_sha, "new": new, "detail": detail,
+                            "finish": lambda: _refresh(commit_sha, detail)}
+            return True, detail
+
+        if was_built and g(["merge-base", "--is-ancestor", was_built, pinned])[0] == 0:
+            return _done(pinned, "already on %s at %s" % (CANONICAL_REF, pinned[:10]), False)
 
         if mine_text is not None:
             mine = mine_text
@@ -1142,7 +1318,9 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
         c_ids = set(p[0] for p in c_pairs)
         revived = [p for p in ask if p in past and p[0] not in c_ids]
         skipping = [p for p in ask if p[0] in skip] if skip else []
-        if gone or ((revived or skipping or rebuild) and op):
+        undone = (not gone and op and op.get("op") in ("add", "edit", "delete", "ack")
+                  and _lines_once_on_ref(rel, pinned, _lines_lost(mine, canon)))
+        if gone or ((revived or skipping or rebuild or undone) and op):
             if not op:
                 return False, ("landing this copy would REMOVE %d line(s) that are on %s - so "
                                "it holds more than a note. Reconcile it by hand; the note is "
@@ -1211,39 +1389,6 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
         if rc != 0 or not blob:
             return False, "could not hash the document (%s)" % (err[:100] or "no reason")
 
-        def _refresh(commit_sha, detail):
-            try:
-                ok, why = _refresh_disk_after_landing(
-                    doc, rel, landed_text, commit_sha, () if before_push else fixes,
-                    only_if=refresh_if() if refresh_if else None,
-                    chain=None if (op or {}).get("stuck") else chain,
-                    efixes=() if before_push else efixes)
-            except (Exception, SystemExit) as ex:
-                # SystemExit too: `_lock` raises it when the doc stays locked, and the note is
-                # on the ref by now, so that must read as "landed, not refreshed".
-                ok, why = False, "the refresh raised %s" % type(ex).__name__
-            detail += _follow_after_note(rel, commit_sha)
-            if ok:
-                return True, detail
-            return True, ("%s - this computer's copy was NOT refreshed to match, because %s"
-                          % (detail, why))
-
-        # Already there word for word (a retry, or a note an orchestrator's landing merged in):
-        # that is landed, not a failure to build a commit.
-        def _with_notes(detail):
-            if built and (built["carried"] or built["skipped"] or built.get("entries")):
-                bits = []
-                for old_e, new_e, _h0, _h1 in built.get("entries") or ():
-                    bits.append("landed as %s, because %s already names a different entry on %s"
-                                % (new_e, old_e, CANONICAL_REF))
-                if built["carried"]:
-                    bits.append("also landed %s, stuck on this computer until now"
-                                % ", ".join(built["carried"]))
-                if built["skipped"]:
-                    bits.append("not landed: %s" % "; ".join(built["skipped"]))
-                detail += " (" + "; ".join(bits) + ")"
-            return detail
-
         rc, on_ref, _ = g(["rev-parse", "%s:%s" % (pinned, rel)])
         if rc == 0 and on_ref == blob:
             if before_push is not None and (fixes or efixes):
@@ -1254,8 +1399,8 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
                     if op is not None:
                         op["fail"] = stop[0]
                     return False, stop[1]
-            return _refresh(pinned, _with_notes("already on %s at %s"
-                                                % (CANONICAL_REF, pinned[:10])))
+            return _done(pinned, _with_notes("already on %s at %s"
+                                             % (CANONICAL_REF, pinned[:10])), False)
 
         try:
             idx = temp_index_path("orchdoc-note-%s.index" % os.getpid())
@@ -1318,11 +1463,13 @@ def land_note(doc, message, removed=(), op=None, mine_text=None, before_push=Non
                 if op is not None:
                     op["fail"] = stop[0]
                 return False, stop[1]
+        if not push:
+            return _done(commit, _with_notes(commit[:10]), True)
 
         branch = CANONICAL_REF.split("/", 1)[-1]
         rc, _, err = g(["push", "origin", "%s:%s" % (commit, branch)], timeout=LAND_NET_TIMEOUT)
         if rc != 0:
-            last = err.splitlines()[-1][:120] if err else "no reason"
+            last = push_refusal_reason(err)
             if ("rejected" in err or "fetch first" in err or "non-fast-forward" in err) \
                     and attempt < 3:
                 if before_push is not None and (fixes or efixes):

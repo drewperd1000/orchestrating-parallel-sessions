@@ -154,7 +154,8 @@ def split_unedited_stale(doc, findings, canon_txt, mine_txt=None):
 def noapprove_norm(body):
     rows = [r.rstrip() for r in (body or "").splitlines()
             if r.strip() and not _WD_STATUS_LINE_RE.match(r) and not STAMP_LINE_RE.match(r)
-            and not NOTE_LINE_RE.match(r) and not PRIORITY_LINE_RE.match(r)]
+            and not NOTE_LINE_RE.match(r) and not PRIORITY_LINE_RE.match(r)
+            and not CLASS_LINE_RE.match(r)]
     st = status_of(body or "")
     return "owner:%s\nlive:%s\n%s" % (owner_text(body or ""), st is None or st in LIVE_STATUS,
                                       "\n".join(rows))
@@ -162,15 +163,15 @@ def noapprove_norm(body):
 
 def unedited_entries(mine_txt, canon_txt, norm=None, doc=None):
     """[(heading line, id)] of the entries in `mine_txt` whose body matches the canonical copy, by
-    the test `split_unedited` documents (acks and Priority lines dropped, or `norm`). An
-    entry not on the canonical copy, or whose id appears there twice, is never unedited.
+    the test `split_unedited` documents (acks, Priority and Class lines dropped, or `norm`).
+    An entry not on the canonical copy, or whose id appears there twice, is never unedited.
     Raises on a parse failure; callers treat that as "every entry edited"."""
     def _unacked(e):
         if norm is not None:
             return norm(e.get("body") or "")
         return "\n".join(note_without_ack(ln) for ln in
                          (e.get("body") or "").strip().splitlines()
-                         if not PRIORITY_LINE_RE.match(ln))
+                         if not PRIORITY_LINE_RE.match(ln) and not CLASS_LINE_RE.match(ln))
 
     canon = {}
     for e in parse_entries(canon_txt.splitlines(), doc=doc)[0]:
@@ -187,10 +188,159 @@ def unedited_entries(mine_txt, canon_txt, norm=None, doc=None):
 
 
 def landing_scoped_codes():
+    """ASK_SHAPE_CODES are not here: they are refused per ask, so the hook reads `aged_asks` for
+    them."""
     out = {"E-STALEPROSE": None}
-    for c in LANDING_BLOCKING:
-        out[c] = noapprove_norm if c in ("E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK") else None
+    for c in LANDING_BLOCKING - ASK_SHAPE_CODES:
+        out[c] = noapprove_norm if c in ("E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK",
+                                         "E-ASKELSEWHERE") else None
     return out
+
+
+def aged_asks(mine_txt, canon_txt, doc=None):
+    """`old` is True when the canonical copy of the same entry already holds the same ask, in the
+    same words and with the same code. So a new or reworded ask is not old, nor is a second
+    copy of one, nor an ask in an entry that was closed or not the human's before. An id
+    that stands twice on the canonical copy has no old asks. Raises when either copy cannot
+    be parsed.
+    """
+    import collections
+
+    def _asks(txt):
+        lines = without_attestations(txt).splitlines()
+        entries = parse_entries(lines, doc=doc)[0]
+        return entries, [(code, line, eid, " ".join(text.split()))
+                         for code, line, eid, text in bad_asks(entries, lines)]
+
+    canon_entries, canon_asks = _asks(canon_txt)
+    seen = collections.Counter(e["id"] for e in canon_entries)
+    left = collections.Counter((code, eid, text) for code, _ln, eid, text in canon_asks
+                               if seen[eid] == 1)
+    out = []
+    for code, line, eid, text in _asks(mine_txt)[1]:
+        old = left[(code, eid, text)] > 0
+        if old:
+            left[(code, eid, text)] -= 1
+        out.append((code, line, eid, old or (code == "W-ASKNOREC" and eid[:1] == "T")))
+    return out
+
+
+def split_old_asks(doc, findings, canon_txt, mine_txt):
+    """A landing answers for the asks it adds or edits; an old ask stays a warning whatever else
+    changed in its entry. `mine_txt` is the text the findings were numbered from. When the
+    asks cannot be compared, nothing is deferred."""
+    if mine_txt is None or not any(f.code in ASK_SHAPE_CODES for f in findings):
+        return findings, []
+    try:
+        old = {(code, line) for code, line, _id, is_old in aged_asks(mine_txt, canon_txt or "", doc)
+               if is_old}
+    except Exception:
+        return findings, []
+    return ([f for f in findings if (f.code, f.line) not in old],
+            [f for f in findings if (f.code, f.line) in old])
+
+
+def _id_order_groups(entries):
+    """{(section, prefix): [(line, number, id)] in document order}. `_reorder_slots` groups the
+    same way."""
+    groups = {}
+    for e in entries:
+        m = re.match(r"^([A-Z]{1,3})(\d+)$", e["id"])
+        if m:
+            groups.setdefault((e.get("section") or "?", m.group(1)), []).append(
+                (e["line"], int(m.group(2)), e["id"]))
+    for items in groups.values():
+        items.sort()
+    return groups
+
+
+def id_order_steps(entries):
+    """[(line, id, the id above it, section)] for each entry whose number is lower than the one
+    above it in its section (E-IDORDER)."""
+    return [(b[0], b[2], a[2], sec) for (sec, _p), items in sorted(_id_order_groups(entries).items())
+            for a, b in zip(items, items[1:]) if b[1] < a[1]]
+
+
+def id_order_finding(steps, doc):
+    """E-IDORDER for a document: one line, naming the first step and the command."""
+    line, eid, above, sec = steps[0]
+    more = ["%s after %s" % (s[1], s[2]) for s in steps[1:9]]
+    return Finding(
+        "E-IDORDER", line, "%s appears after %s in '%s'%s: the numbers do not run in order" % (
+            eid, above, str(sec)[:34],
+            " (and %s%s)" % (", ".join(more), ", ..." if len(steps) > 9 else "") if more else ""),
+        "orchdoc.py reorder --doc %s --commit   (moves whole entries, changes no line)"
+        % (_orchdoc_slug_or_none(doc) or Path(doc).name))
+
+
+def id_order_findings(entries, doc):
+    """[E-IDORDER] when a number in `entries` is out of order, else []. Read by `check_doc` and by
+    `commit` before gate 0."""
+    steps = id_order_steps(entries)
+    return [id_order_finding(steps, doc)] if steps else []
+
+
+def id_order_of_doc(doc):
+    """The E-IDORDER findings `check_doc(doc)` gives, from the entry list alone. [] when the file
+    cannot be read: gate 0 refuses that as E-IO."""
+    try:
+        lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return id_order_findings(parse_entries(lines, doc=doc)[0], doc)
+
+
+def split_old_order(findings, mine_txt, canon_txt, doc):
+    """A landing answers for the order it changes: two entries that already stood in this order on
+    the canonical copy do not refuse it."""
+    if mine_txt is None or not any(f.code == "E-IDORDER" for f in findings):
+        return findings, []
+    was = {}
+    for (_sec, pre), items in _id_order_groups(parse_entries((canon_txt or "").splitlines())[0]).items():
+        for n, (_l, _n, eid) in enumerate(items):
+            was[eid] = ((_sec, pre), n)
+
+    def old(eid, above):
+        a, b = was.get(above), was.get(eid)
+        return bool(a and b and a[0] == b[0] and a[1] < b[1])
+    new = [s for s in id_order_steps(parse_entries(mine_txt.splitlines())[0]) if not old(s[1], s[2])]
+    kept = [f for f in findings if f.code != "E-IDORDER"]
+    deferred = [f for f in findings if f.code == "E-IDORDER"]
+    if new:
+        return kept + [id_order_finding(new, doc)], []
+    return kept, deferred
+
+
+def split_old_unidentified(findings, mine_txt, canon_txt):
+    """A heading with no id has no entry to ask `split_unedited` about, so it is kept only when its
+    line is one this landing adds and it stands in section 2 or 3. `mine_txt` is the text
+    the findings were numbered from."""
+    if not any(f.code == "W-UNIDENTIFIED" for f in findings):
+        return findings, []
+    if mine_txt is None:
+        return findings, []                       # cannot say which are old: refuse
+    mine = mine_txt.splitlines()
+    added = set(_added_rows((canon_txt or "").splitlines(), mine))
+    section = _governing_outside_fences(mine)
+    kept, deferred = [], []
+    for f in findings:
+        i = f.line - 1
+        if f.code != "W-UNIDENTIFIED" or (
+                i in added and str(section[i]).split(".")[0] in ("2", "3")):
+            kept.append(f)
+        else:
+            deferred.append(f)
+    return kept, deferred
+
+
+def split_old_lines(findings, mine_txt, canon_txt):
+    """`mine_txt` is the text the findings were numbered from; without it nothing is deferred.
+    """
+    if mine_txt is None or not any(f.code in LINE_SCOPED_CODES for f in findings):
+        return findings, []
+    added = set(_added_rows((canon_txt or "").splitlines(), mine_txt.splitlines()))
+    old = [f for f in findings if f.code in LINE_SCOPED_CODES and f.line - 1 not in added]
+    return [f for f in findings if f not in old], old
 
 
 def split_unedited(doc, findings, canon_txt, codes, norm=None, mine_txt=None):
@@ -222,6 +372,7 @@ def split_unedited(doc, findings, canon_txt, codes, norm=None, mine_txt=None):
     return kept, deferred
 
 
+@_one_touches_read()
 def cmd_stale_sweep(args):
     """
     Never blocks (exit 0). A scheduled task runs `orchdoc.py check --stale-sweep`.
@@ -252,14 +403,32 @@ def cmd_stale_sweep(args):
             sys.stdout.flush()
     finally:
         CHECK_ONLY = _prev_only
+    say_unread_creation_times()
     print()
     print("stale entries: %d" % total)
     return 0
 
 
+@_one_touches_read()
+def cmd_check_edited(args):
+    worst = 0
+    for d in resolve_docs(args):
+        rel = os.path.relpath(str(d.resolve()), str(Path(PROJECTS).resolve())).replace("\\", "/")
+        rc, canon, _ = git(["show", "%s:%s" % (CANONICAL_REF, rel)])
+        worst |= report(d, preflight_findings(d, canon if rc == 0 else ""), quiet=args.quiet,
+                        strict=True)
+    print("\nedited entries only, against %s as last fetched. `commit` runs this first, then the "
+          "rest of gate 0 (`check` without --edited) and the second reader of asks." % CANONICAL_REF)
+    print("\npre-flight %s" % ("REFUSES" if worst else "PASSES"))
+    return worst
+
+
+@_one_touches_read()
 def cmd_check(args):
     if getattr(args, "stale_sweep", False):
         return cmd_stale_sweep(args)
+    if getattr(args, "edited", False):
+        return cmd_check_edited(args)
     docs = resolve_docs(args)
     if not docs:
         print("no OrchDocs found", file=sys.stderr)
@@ -305,6 +474,8 @@ def cmd_check(args):
         print("          rewriting shared history. Reported, not blocking.")
         for t, (when, subject, _why) in sorted(_old.items()):
             print("            %s  %s  (%s)" % (when[:10], t, subject[:52]))
+
+    say_unread_creation_times()
 
     if PRODUCT_NOTES:
         print()

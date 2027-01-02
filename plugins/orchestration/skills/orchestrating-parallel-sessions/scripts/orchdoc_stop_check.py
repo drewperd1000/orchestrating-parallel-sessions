@@ -11,18 +11,6 @@ Static instructions did not fix this. The rule was already written at the top of
 the OrchDoc itself, in the skill, and in CLAUDE.md - and was still broken, because
 it is an attention-decay problem, not a knowledge problem. So this is the
 mechanical backstop: a check that runs when the session finishes a turn.
-
-DESIGN NOTES
-------------
-- Fails OPEN, always. Any unexpected error exits 0 silently. A broken guard must
-  never break a session.
-- ASCII-only output (Windows console encoding rule).
-- Cheap on the ordinary path: a few stat() calls and one small JSON read/write. No network,
-  no git. The duplicate-ask check (below) also reads the Stop payload from stdin on a thread
-  that gives up after STDIN_WAIT seconds and, only for a reply that cites another group's id,
-  parses that group's OrchDoc once. Its text is capped (DUP_MAX_TEXT) before any regex runs.
-- Not a nag: it only fires for a session that has ALREADY shown it owns a doc, and
-  only when that doc went untouched for a whole turn.
 """
 
 import re
@@ -70,7 +58,14 @@ def _plugin_workspace():
     return None
 
 
-PROJECTS = Path(os.environ.get("ORCHDOC_STOP_WORKSPACE") or _plugin_workspace() or _MAIN_CHECKOUT)
+try:  # a session in another project reads that project's OrchDocs, never the ones beside these
+    import project_workspace as _project_workspace
+    _OTHER = _project_workspace.other_project()
+except Exception:  # a partial delivery: there is only one project
+    _OTHER = None
+PROJECTS = Path(os.environ.get("ORCHDOC_STOP_WORKSPACE")
+                or (_OTHER and _OTHER["session_root"])
+                or _plugin_workspace() or _MAIN_CHECKOUT)
 try:
     from shared_state import home_state_dir as _home_state_dir
 except ImportError:  # a hook must never die on a missing helper
@@ -124,7 +119,8 @@ WORKTREES = Path(_MAIN_CHECKOUT).parent / (Path(_MAIN_CHECKOUT).name + "-worktre
 def _git(ws, args):
     try:
         r = subprocess.run(["git", "-C", str(ws)] + args,
-                           capture_output=True, text=True, timeout=20, creationflags=flags())
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=20, creationflags=flags())
         return r.stdout if r.returncode == 0 else ""
     except Exception:
         return ""
@@ -133,6 +129,8 @@ def _git(ws, args):
 def _worktree_roots():
     """Folders that hold orchestrator worktrees: the live `.worktrees` under the workspace, then
     the older sibling folder."""
+    if _OTHER:      # a project keeps its worktrees in a folder of its root
+        return [Path(_OTHER["root"]) / "worktrees", PROJECTS / ".worktrees"]
     return [PROJECTS / ".worktrees", WORKTREES]
 
 
@@ -451,6 +449,17 @@ def _instruction_report(doc, orch, pending):
         "first if you are about to work on it; the block is not a place to think.\n"
         % (show, doc.name, pending[0][1]))
     return head + "".join(body) + tail
+
+
+def _note_search_block(pending):
+    if not (Path(__file__).resolve().parent / "reader_note_search.py").is_file():
+        return ""
+    try:
+        import reader_note_search
+        return reader_note_search.block([p[3] for p in pending[:10]], _session_id())
+    except Exception as exc:
+        return ("The knowledge base was NOT searched for the note above (%s). Search it yourself."
+                % type(exc).__name__)
 
 
 _PROSE_BLOCK = 200
@@ -1018,6 +1027,10 @@ def main() -> int:
     if pending:
         sys.stderr.write(_instruction_report(doc, orch, pending))
         _bump(state_file, dict(state, orch=orch, hold_blocks=held_before + 1), state, +1)
+        sys.stderr.flush()              # the note is out before the search starts
+        found = _note_search_block(pending)
+        if found:
+            sys.stderr.write("\n" + found + "\n")
         return 2
 
     if _hold_gates(state_file, state, orch) == 2:

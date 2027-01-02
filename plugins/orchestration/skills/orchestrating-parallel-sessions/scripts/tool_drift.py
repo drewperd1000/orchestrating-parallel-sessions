@@ -12,6 +12,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 import time
 try:
     from no_window import flags
@@ -67,12 +68,21 @@ TOOLS = ["orchdoc.py", "pause_cues.py", "reader_full_rewrite.py", "script_note_s
          "publish_scrub.py", "generated_writes.py",
          "reader_collection_view.py", "reader_collections.py", "reader_collections_library.py",
          "reader_token_js.py",
+         "reader_orders.py", "orders.py", "orders_mirror.py",
          ]
 
 OPTIONAL_IMPORTS = {
+    "check_numeric_provenance.py": "reads this workspace's OrchDocs; W-BARENUMBER is silent without it",
+    "check_supersession_edges.py": "reads this workspace's OrchDocs; W-UNNAMEDOLD is silent without it",
     "rule_registry.py": "names the workspace owner and its own rule-book files",
     "hook_mode.py": "reads this workspace's hook-modes.json; commit warns without it",
     "reader_link_base.py": "names this workspace's own link worker; links stay local without it",
+    "project_config.py": "reads this computer's project list; a copy without it has one project",
+    "project_workspace.py": "needs project_config.py; a copy without it has one project",
+    "final_night_usage_guard.py": "reads this workspace's usage files; orders.py works out the "
+                                  "weekly reset without it",
+    "alert_log.py": "writes this workspace's fleet alert log; without it a change to the branch "
+                    "orders is told on the Orders page and in reader.log only",
 }
 
 COMPANIONS = {"mentions.py": ["route.py", "knowledge_gate.py", "knowledge_pages.py"],
@@ -91,7 +101,10 @@ COMPANIONS = {"mentions.py": ["route.py", "knowledge_gate.py", "knowledge_pages.
               "reader_collections.py": ["render_orchdoc_reader.py", "reader_collection_view.py"],
               "reader_collections_library.py": ["render_orchdoc_reader.py", "reader_scripts.py",
                                                 "reader_collections.py"],
-              "reader_token_js.py": ["render_orchdoc_reader.py"]}
+              "reader_token_js.py": ["render_orchdoc_reader.py"],
+              "reader_orders.py": ["render_orchdoc_reader.py"],
+              "orders_mirror.py": ["render_orchdoc_reader.py"],
+              "orders.py": ["reader_orders.py", "orders_mirror.py"]}
 
 PARTS = {"orchdoc.py": "orchdoc_parts", "render_orchdoc_reader.py": "reader_parts"}
 
@@ -137,6 +150,18 @@ def _live_cache_choice():
 
 def _live_cache_dir():
     return _live_cache_choice()[0]
+
+
+def write_targets(mirrors):
+    """["<mirror>: <folder> - chosen by <rule>"], one for each folder --sync writes into."""
+    out = []
+    for label, root in mirrors:
+        how = "its fixed place in MIRRORS"
+        if label == CACHE_LABEL:
+            root, how = _live_cache_choice()
+        if root is not None and root.exists():
+            out.append("%s: %s - chosen by %s" % (label, root, how))
+    return out
 
 
 def _lf(b):
@@ -315,30 +340,29 @@ def _history(rel):
 
 
 def _past_versions(rel):
-    """{sha256 hex of each version `rel` has had on origin/main, CRLF folded to LF}, or an
-    empty set. The blob ids come from _history; their bytes from one `git cat-file --batch`."""
+    """{sha256 hex of each version `rel` has had on origin/main, CRLF folded to LF}, or an empty
+    set. The ids go in through a file: a pipe that is written and read in turn can deadlock."""
     ids = _history(rel)
     if not ids:
         return set()
-    r = subprocess.run(["git", "-C", str(CANON), "cat-file", "--batch"],
-                       input="".join(i + "\n" for i in sorted(ids)).encode(),
-                       capture_output=True, env=dict(os.environ, MSYS_NO_PATHCONV="1"),
-                       creationflags=flags())
-    if r.returncode != 0:
-        return set()
-    out, pos, found = r.stdout, 0, set()
-    while pos < len(out):
-        nl = out.find(b"\n", pos)
-        if nl < 0:
-            break
-        head = out[pos:nl].split()
-        pos = nl + 1
-        if len(head) != 3 or head[1] != b"blob":
-            continue                          # "<id> missing": no content follows
-        size = int(head[2])
-        found.add(hashlib.sha256(_lf(out[pos:pos + size])).hexdigest())
-        pos += size + 1                       # the content, then the LF that ends it
-    return found
+    found = set()
+    with tempfile.TemporaryFile() as wanted:
+        wanted.write("".join(i + "\n" for i in sorted(ids)).encode())
+        wanted.seek(0)
+        p = subprocess.Popen(["git", "-C", str(CANON), "cat-file", "--batch"], stdin=wanted,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(os.environ, MSYS_NO_PATHCONV="1"), creationflags=flags())
+        with p:
+            while True:
+                head = p.stdout.readline().split()
+                if not head:
+                    break
+                if len(head) != 3 or head[1] != b"blob":
+                    continue                          # "<id> missing": no content follows
+                body = p.stdout.read(int(head[2]))
+                p.stdout.read(1)                      # the LF that ends the content
+                found.add(hashlib.sha256(_lf(body)).hexdigest())
+    return found if p.returncode == 0 else set()
 
 
 def provably_older(path, rel, cache):
@@ -460,7 +484,7 @@ def part_names(folder, from_worktree):
         return sorted(p.name for p in d.glob("*.py")) if d.is_dir() else []
     r = subprocess.run(["git", "-C", str(CANON), "ls-tree", "--name-only", "--full-tree",
                         "origin/main", "--", ".shared/scripts/%s/" % folder],
-                       capture_output=True, text=True,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
                        env=dict(os.environ, MSYS_NO_PATHCONV="1"), creationflags=flags())
     return sorted(ln.rsplit("/", 1)[-1] for ln in r.stdout.splitlines()
                   if ln.endswith(".py")) if r.returncode == 0 else []
@@ -477,10 +501,76 @@ def source_bytes(tool, rel, from_worktree):
             return (CANON / tool).read_bytes()
         except OSError:
             return None
+    got = _ref_blob("origin/main:%s" % rel)
+    if got is not _NO_BATCH:
+        return got
     r = subprocess.run(["git", "-C", str(CANON), "show", "origin/main:%s" % rel],
                        capture_output=True,
                        env=dict(os.environ, MSYS_NO_PATHCONV="1"), creationflags=flags())
     return r.stdout if r.returncode == 0 else None
+
+
+_NO_BATCH = object()
+_BATCH = {"proc": None, "failed": False}
+
+
+def _batch_proc():
+    if _BATCH["failed"]:
+        return None
+    # The reader belongs to the repo it was started in: a caller that moves CANON (the tests do,
+    # and so may a longer-lived importer) gets a fresh one. A moved ref needs no restart:
+    # cat-file resolves `origin/main:<path>` again on every request.
+    if _BATCH["proc"] is not None and _BATCH.get("canon") != str(CANON):
+        try:
+            _BATCH["proc"].kill()
+        except OSError:
+            pass
+        _BATCH["proc"] = None
+    if _BATCH["proc"] is None or _BATCH["proc"].poll() is not None:
+        _BATCH["canon"] = str(CANON)
+        try:
+            _BATCH["proc"] = subprocess.Popen(
+                ["git", "-C", str(CANON), "cat-file", "--batch"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=dict(os.environ, MSYS_NO_PATHCONV="1"), creationflags=flags())
+        except OSError:
+            _BATCH["failed"] = True
+            return None
+    return _BATCH["proc"]
+
+
+def _ref_blob(spec):
+    """The blob bytes for `<ref>:<path>`, None when the ref has no such file, or _NO_BATCH when
+    the batch reader cannot be used (the caller then runs `git show` as before)."""
+    p = _batch_proc()
+    if p is None:
+        return _NO_BATCH
+    try:
+        p.stdin.write(spec.encode("utf-8") + b"\n")
+        p.stdin.flush()
+        head = p.stdout.readline().decode("utf-8", "replace").split()
+        if not head:
+            raise OSError("cat-file --batch closed")
+        if len(head) == 2 and head[1] == "missing":
+            return None
+        if len(head) != 3 or head[1] != "blob":
+            return None  # a tree or tag is not a tool's bytes; git show would not give them either
+        size = int(head[2])
+        data = b""
+        while len(data) < size:
+            chunk = p.stdout.read(size - len(data))
+            if not chunk:
+                raise OSError("cat-file --batch ended inside a blob")
+            data += chunk
+        p.stdout.read(1)  # the newline git prints after each blob
+        return data
+    except (OSError, ValueError):
+        _BATCH["failed"] = True
+        try:
+            p.kill()
+        except OSError:
+            pass
+        return _NO_BATCH
 
 
 def main(argv=None):
@@ -511,6 +601,8 @@ def main(argv=None):
     # What --sync did, counted from what is ON DISK afterwards, never from what it tried.
     synced, skipped, failed, current = [], [], [], 0
     print("tool drift - canonical is %s" % CANON)
+    for line in write_targets(mirrors) if a.sync else ():
+        print("  sync: writes into %s" % line)
     print()
     for tool, canon, copies in rows:
         bad = [c for c in copies if c[1] != canon]

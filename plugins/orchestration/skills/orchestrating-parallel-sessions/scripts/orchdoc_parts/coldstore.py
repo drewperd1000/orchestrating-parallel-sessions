@@ -3,7 +3,7 @@
 import os
 
 COLD_DIR = "orchdoc-archive"
-COLD_ON = frozenset({"o99"})
+COLD_ON = frozenset({"o99", "o910"})
 COLD_DOCS = COLD_ON | frozenset(d for d in os.environ.get("ORCHDOC_COLD_DOCS", "").split(",") if d)
 #: Per doc: §99 subsections whose entries never move ("99.1" keeps §99.1 and anything under it).
 COLD_KEEP = {"o913": ("99.1",)}
@@ -164,7 +164,7 @@ def doc_full_lines(path, text=None):
     """A doc's lines (split on "\\n") with every moved entry's text put back. For a reader that
     needs §99 bodies: the full text exists in the doc and its archive file together."""
     if text is None:
-        text = Path(str(path)).read_text(encoding="utf-8")
+        text = _doc_path(path).read_text(encoding="utf-8")
     lines = text.split("\n")
     raw, blocks, _o, why = read_cold_file(path)
     if not blocks or why:
@@ -234,7 +234,7 @@ def cold_moved_ids(path):
     if not blocks or why:
         return {}
     try:
-        lines = Path(str(path)).read_text(encoding="utf-8").split("\n")
+        lines = _doc_path(path).read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError):
         return {}
     _full, used = cold_restore(lines, blocks)
@@ -336,6 +336,9 @@ def cold_plan(doc, lines, today=None, exclude=(), docs=None, keep=None):
             continue
         if newest >= cutoff:
             hold("its newest date is under %d days old" % COLD_AGE_DAYS, eid)
+            continue
+        if any(_OPEN_BOX_RE.match(x) for x in block):
+            hold("it holds an unticked box", eid)
             continue
         moves.append((eid, start, end))
     return moves, held
@@ -592,16 +595,16 @@ def cmd_cold_verify(args):
         ref_is_git = bool(args.base) and not Path(args.base).is_file()
         global CANONICAL_REF
         _prev_ref = CANONICAL_REF
-        _set = _dry_run_text(doc)
+        judged = _DryRunDoc(str(doc))
         codes, lists = {}, {}
         try:
             if ref_is_git:
                 CANONICAL_REF = args.base       # the ask rules read the old asks from the base
             for label, text in (("before", full_before), ("after", after)):
                 text = meta_refreshed_text(doc, text, landing_now=True) or text
-                _set(text)
+                judged.dry_text = text
                 fs, _t, _ds, _dn = gate0_findings(
-                    doc, canon, old_lines=canon.split("\n"), classify=(label == "after"),
+                    judged, canon, old_lines=canon.split("\n"), classify=(label == "after"),
                     say=lambda m: print("  " + m.strip()))
                 cnt = defaultdict(int)
                 for f in fs:
@@ -609,7 +612,6 @@ def cmd_cold_verify(args):
                 codes[label], lists[label] = cnt, fs
         finally:
             CANONICAL_REF = _prev_ref
-            _dry_run_text_clear()
         new = sorted(c for c, k in codes["after"].items() if k > codes["before"].get(c, 0))
         for f in lists["after"]:
             if f.code in new:

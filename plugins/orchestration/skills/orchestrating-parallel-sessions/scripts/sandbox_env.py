@@ -108,6 +108,9 @@ def isolate(prefix="sandbox-", keep=False):
     # the human. A test sandbox makes no model call; a test that wants a verdict sets
     # ORCHDOC_ASK_CLASSIFIER=stub:<verdict> itself.
     os.environ["ORCHDOC_ASK_CLASSIFIER"] = "off"
+    # In a cloud session orders_mirror.py fetches the human's orders from this clone's remote. A test
+    # reads none, unless it names a repository of its own.
+    os.environ["ORDERS_REPO"] = str(root / "no-orders-repo")
     if not keep:
         atexit.register(_remove_tree, str(root))
     return root

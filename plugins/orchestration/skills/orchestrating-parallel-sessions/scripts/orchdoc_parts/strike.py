@@ -214,7 +214,8 @@ def cmd_strike(args):
     if args.dry_run:
         print("  DRY RUN - nothing written. Re-run with --commit.")
         return 0
-    write_doc(doc, "\n".join(out), expect=_before_txt)
+    write_doc(doc, "\n".join(out), expect=_before_txt,
+              removes=[lines[n - 1] for n in spans_only + [c[0] for c in changed]])
     print("  written.")
     return 0
 
@@ -226,6 +227,7 @@ def _reorder_slots(lines, entries):
     `start..body_end` is the block that MOVES; `body_end..end` is a pinned TAIL.
     """
     NUM = re.compile(r"^([A-Z]{1,3})(\d+)$")
+    starts = {s["line"] - 1 for s in _parse_entries(lines)[1] if s["starts"]}
     spans = []
     for idx, e in enumerate(entries):
         start = e["line"] - 1
@@ -236,7 +238,7 @@ def _reorder_slots(lines, entries):
             if lines[j].lstrip().startswith("```"):
                 fenced = not fenced
                 continue
-            if not fenced and re.match(r"^#{1,2}\s", lines[j]):
+            if not fenced and j in starts:
                 body_end = j
                 break
         spans.append((start, body_end, end, e))

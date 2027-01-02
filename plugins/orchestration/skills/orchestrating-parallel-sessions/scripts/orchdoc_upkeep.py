@@ -32,7 +32,6 @@ except ImportError:  # a partial delivery must not take the tool down
     def _flags(extra=0):
         return extra
 
-# The codes this module can emit. None of them is blocking - see the docstring.
 CODES = ("W-PLATEOWNER", "W-HUMANLINE", "W-NEWERSIBLING", "W-RULEDNOTLANDED",
          "W-ONEWAYCITE", "W-NOSUBITEMS", "W-NOCLASS", "W-UNIDENTIFIED", "W-UNNUMBERED", "W-SWEEPOPEN",
          "W-TITLEHIDESASK", "W-EXTERNALCLAIM", "W-UPKEEPCRASH")
@@ -685,7 +684,7 @@ def check_no_subitems(d):
 
 
 def check_no_class(d):
-    """W-NOCLASS: a live W entry with neither a `**Class:**` letter nor a human `**Priority:**`.
+    """W-NOCLASS: a live W entry with neither a `**Priority:**` from the human nor an assessed `**Class:**`.
     """
     try:
         import priority as _prio
@@ -695,12 +694,24 @@ def check_no_class(d):
     for e in d.entries:
         if not _is_live(e, od) or not re.match(r"^W\d", e["id"]):
             continue
-        if _prio.class_of(e["body"]):
+        default = _prio.is_default_class(e["body"])
+        if _prio.class_of(e["body"]) and not default:
             continue
+        status = od.status_of(e["body"])
+        if status == "OPEN":
+            effect = ("`priority.py queue` counts it as C (B while an open A or B entry depends "
+                      "on it) and the night shift never takes it")
+        elif status == "IN PROGRESS":
+            effect = ("the night shift never takes it, and `priority.py queue` lists only OPEN "
+                      "entries")
+        else:
+            effect = "neither `priority.py queue` nor the night shift lists a %s entry" % status
         out.append(od.Finding(
             "W-NOCLASS", e["line"],
-            "%s is %s with no `**Class:**` line and no priority chosen by the human, so the work queue "
-            "counts it as C" % (e["id"], od.status_of(e["body"])),
+            "%s is %s with %s and no priority chosen by the human, so %s"
+            % (e["id"], status,
+               "only the default class `add` wrote" if default else "no `**Class:**` line",
+               effect),
             "add `**Class:** B|C|D - <reason>` under the Status line (A is only the human's NOW)"))
     return out
 

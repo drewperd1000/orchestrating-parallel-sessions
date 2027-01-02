@@ -114,6 +114,8 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .ebtn{display:flex;gap:.45rem;align-items:baseline;width:100%;text-align:left;font:inherit;
   padding:.3rem .45rem;border:0;border-left:2px solid transparent;border-radius:0 6px 6px 0;
   background:none;color:var(--ink);cursor:pointer;line-height:1.35}
+/* each row has a layer of its own (see `.entry,.ebtn` below); the z-index keeps the next row off a focused row's outline */
+.ebtn:focus-visible{z-index:1}
 .ebtn:hover{background:var(--wash)}
 .ebtn.cur{background:var(--sel);border-left-color:var(--gold)}
 .eid{font-weight:700;font-size:.78rem;font-family:ui-monospace,Menlo,Consolas,monospace;
@@ -150,7 +152,7 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .ts-row.done .ts-title{color:var(--faint);text-decoration:line-through}
 .ts-title{flex:1 1 14rem;min-width:0}
 .ts-row .today-acts{margin:0}
-.hdr-acts{display:inline-flex;gap:.4rem;align-items:center;margin-left:auto}
+.hdr-acts{display:inline-flex;flex-wrap:wrap;justify-content:flex-end;gap:.4rem;align-items:center;margin-left:auto;max-width:100%}
 .dt-btn.on{background:var(--gold);color:#241d0c;border-color:var(--gold)}
 .prio-sel{font:inherit;font-size:.78rem;color:var(--ink);background:var(--panel);
   border:1px solid var(--line);border-radius:6px;padding:.1rem .3rem}
@@ -200,8 +202,9 @@ pre code{background:none;border:0;padding:0;font-size:.85em;overflow-wrap:normal
 .docins-say a{color:var(--goldink)}
 
 
-/* --docins-h: a jump lands BELOW the sticky instruction bar, not under it (`jump()` reads this). */
+@property --docins-h{syntax:"<length>";inherits:false;initial-value:0px}
 
+.entry,.ebtn{position:relative}
 .entry{scroll-margin-top:calc(var(--docins-h,0rem) + 1rem);margin:0 0 2.6rem;padding:0 0 2.2rem;
   border-bottom:1px solid var(--line2);max-width:62rem}
 

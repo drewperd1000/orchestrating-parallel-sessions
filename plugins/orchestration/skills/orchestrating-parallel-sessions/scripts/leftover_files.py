@@ -41,6 +41,8 @@ PLAIN_BASE = "refs/remotes/origin/main"
 TIMEOUT = 60
 #: Paths per `git log`, so its command line stays far below Windows' 32,767 characters.
 BATCH = 100
+#: A caller with a time budget sets this: seconds wanted -> seconds allowed (it may raise).
+limit = None
 
 
 class CannotCheck(Exception):
@@ -60,11 +62,12 @@ def _said(err):
 
 def _git(top, args):
     what = next((a for a in args if not a.startswith("-")), "?")
+    seconds = limit(TIMEOUT) if limit else TIMEOUT
     try:
-        p = subprocess.run(["git", "-C", top] + args, capture_output=True, timeout=TIMEOUT,
+        p = subprocess.run(["git", "-C", top] + args, capture_output=True, timeout=seconds,
                            creationflags=flags())
     except subprocess.TimeoutExpired:
-        raise CannotCheck("git %s took longer than %d seconds" % (what, TIMEOUT))
+        raise CannotCheck("git %s took longer than %d seconds" % (what, seconds))
     except OSError as e:
         raise CannotCheck("git did not run: %s" % e)
     if p.returncode != 0:

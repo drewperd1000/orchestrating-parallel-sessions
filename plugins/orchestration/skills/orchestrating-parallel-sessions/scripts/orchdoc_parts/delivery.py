@@ -113,7 +113,37 @@ def _own_lines_not_in_copy(rel, ref, base, me, mine):
     return absent
 
 
-def _split_by_seen(doc, rel, ref, lost, base=None, mine=None):
+def _put_back_by_copy(rel, ref, extra, base=None, edited_ns=None):
+    """Which of `extra` (authored lines of the copy that the ref lacks) the ref LOST after this
+    copy was taken: landing them would undo somebody's removal. -> a list, or None when git
+    could not answer.
+    """
+    left = [l for l in extra if l.strip()]
+    if not left:
+        return []
+    old = set()
+    if base:
+        rc, txt, _ = git(["show", "%s:%s" % (base, rel)])
+        for l in (txt.split("\n") if rc == 0 else ()):      # not there at the base: nothing old
+            old |= _added_forms(l)
+    if edited_ns is not None:
+        since = _dt.datetime.fromtimestamp(edited_ns / 1e9).astimezone().isoformat()
+        rc, out, _ = git(["log", "-p", "--format=", "--unified=0", "--diff-algorithm=histogram",
+                          "--since=%s" % since, ref, "--", rel])
+        if rc != 0:
+            return None
+        in_hunk = False
+        for l in out.split("\n"):
+            if l.startswith("diff --git "):
+                in_hunk = False
+            elif l.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and l.startswith("-"):
+                old |= _added_forms(l[1:])
+    return [l for l in left if l.strip() in old]
+
+
+def _split_by_seen(doc, rel, ref, lost, base=None, mine=None, edited_ns=None):
     """(seen, unseen) - lines the author had when they wrote this copy, and lines they did not.
 
     Who "me" is: `running_orchestrator()`, else the orchestrator the doc's filename names.
@@ -124,7 +154,8 @@ def _split_by_seen(doc, rel, ref, lost, base=None, mine=None):
     """
     me = running_orchestrator() or doc_owner_id(doc)
     try:
-        mtime = _dt.datetime.fromtimestamp(doc.stat().st_mtime).astimezone()
+        mtime = _dt.datetime.fromtimestamp(
+            (edited_ns_of(doc) if edited_ns is None else edited_ns) / 1e9).astimezone()
     except OSError:
         return [], list(lost)
     since = mtime.isoformat()
@@ -175,6 +206,180 @@ def _split_by_seen(doc, rel, ref, lost, base=None, mine=None):
     return seen, unseen
 
 
+EDITED_DIR = "orchdoc-edited"
+EDITED_KEPT = 8
+
+
+def _edited_path(doc):
+    """The record file for the copy at `doc`, in that checkout's own git directory (each worktree
+    has one), so it never shows as an untracked file. None outside a git checkout."""
+    doc = Path(doc)
+    rc, out, _ = git(["rev-parse", "--git-path", "%s/%s.json" % (EDITED_DIR, doc.name)],
+                     cwd=doc.parent)
+    if rc != 0 or not out.strip():
+        return None
+    p = Path(out.strip())
+    return p if p.is_absolute() else doc.parent / p
+
+
+def _edited_rows(path):
+    """[[blob id, ns], ...] from a record file, newest first; [] when there is none to read."""
+    try:
+        rows = json.loads((_job_bytes(path) or b"[]").decode("utf-8"))
+        return [r for r in rows if isinstance(r, list) and len(r) == 2
+                and isinstance(r[0], str) and isinstance(r[1], int)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def edited_ns_of(doc):
+    """When the author last wrote the copy at `doc`, in ns: the recorded time when the file holds
+    exactly the text it was recorded for, else the file's modified time. Raises OSError when the
+    file cannot be read."""
+    doc = Path(doc)
+    now = doc.stat().st_mtime_ns
+    path = _edited_path(doc)
+    rows = _edited_rows(path) if path is not None else []
+    if rows:
+        try:
+            blob = _text_blob(doc.read_bytes().decode("utf-8"))
+        except UnicodeDecodeError:
+            return now
+        for b, ns in rows:
+            if b == blob:
+                return min(ns, now)
+    return now
+
+
+def _keep_edited(doc, text, ns):
+    """Record that a copy holding exactly `text` was last written by its author at `ns`. Never
+    raises: without the record the file's own time answers, as before."""
+    try:
+        path = _edited_path(doc)
+        if path is None:
+            return
+        blob = _text_blob(text)
+        rows = [r for r in _edited_rows(path) if r[0] != blob]
+        _job_write(path, [[blob, ns]] + rows[:EDITED_KEPT - 1])
+    except Exception:
+        pass
+
+
+def write_for_reader(doc, text, expect=None):
+    """`write_doc` for a write that is not the author reading and editing the doc: a Reader save,
+    an ack, a renumbering. Call it under the doc's lock.
+
+    The record goes first. It names the text about to be written, so a process killed between
+    the two leaves a record of a text that is not on disk, which changes nothing."""
+    try:
+        _keep_edited(doc, text, edited_ns_of(doc))
+    except OSError:
+        pass
+    # removes=True: each of these callers takes out its own note or row, or puts back a text it
+    # kept, and checks by re-reading.
+    write_doc(doc, text, expect=expect, removes=True)
+
+
+class _EditTime:
+    """
+    `_split_by_seen` reads the modified time as the time the author last wrote the copy. `commit`
+    refreshes the meta block, archives and merges notes before gate 1 runs, and each write set
+    that time to now: gate 1 then read a line another session had landed since the real last edit
+    as one the author had seen, and removed it. `ns` is the author's time when `commit` started
+    (`edited_ns_of`). `keep` records it for the text such a write left, so that a refused `commit`
+    does not make the next one pass.
+    """
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.ns = edited_ns_of(doc)
+        self.last = doc.stat().st_mtime_ns
+
+    def keep(self):
+        try:
+            now = self.doc.stat().st_mtime_ns
+            if now != self.last:
+                self.last = now
+                _keep_edited(self.doc, self.doc.read_text(encoding="utf-8"), self.ns)
+        except (OSError, UnicodeDecodeError):
+            pass            # held open: `ns` still tells this run; only a re-run loses it
+
+
+def _authored_forms(text):
+    """The authored lines of `text` in the form gate 1 compares, generated regions left out.
+    Raises ValueError when a region's markers are broken."""
+    rows = text.splitlines()
+    spans, why = derived_spans(rows)
+    if why:
+        raise ValueError(why)
+    forms = (_authored_form(l) for i, l in enumerate(rows)
+             if l.strip() and not any(lo <= i <= hi for lo, hi in spans))
+    return [f for f in forms if f]
+
+
+def entries_missing_from(canon_txt, mine_txt, doc):
+    """Nothing in this tool removes an entry's heading, so a missing one means an old copy or a
+    deletion made by hand."""
+    have = {e["id"] for e in parse_entries(mine_txt.splitlines())[0]} | set(_cold_blocks_cached(doc))
+    return list(dict.fromkeys(e["id"] for e in parse_entries(canon_txt.splitlines())[0]
+                              if e["id"] not in have))
+
+
+def stale_copy_reason(doc):
+    """
+    The copy is stale when it lacks an entry that is on the canonical ref, or a line gate 1 would
+    refuse to remove. A missing note is not counted: `commit` merges notes in (B1). Reads the ref
+    as last fetched. None when git has no such file or cannot say, so an offline run, a new doc
+    and a folder outside git all go on.
+    """
+    doc = Path(doc)
+    try:
+        rc, canon, _ = git(["show", "%s:./%s" % (CANONICAL_REF, doc.name)], cwd=doc.parent)
+        if rc != 0:
+            return None
+        mine_txt = doc.read_text(encoding="utf-8", errors="replace")
+        if mine_txt.rstrip() == canon.rstrip():
+            return None
+        ids = entries_missing_from(canon, mine_txt, doc)
+        if ids:
+            return "it lacks %d entr%s that %s on %s: %s%s" % (
+                len(ids), "y" if len(ids) == 1 else "ies", "is" if len(ids) == 1 else "are",
+                CANONICAL_REF, ", ".join(ids[:8]), " and more" if len(ids) > 8 else "")
+        if Path(doc).resolve().parent != Path(PROJECTS).resolve():
+            return None         # gate 1's test runs git in the workspace
+        merged = merge_canonical_notes(canon, mine_txt, moved_txt=cold_text(doc))[0] or mine_txt
+        mine = _authored_forms(merged)
+        have, joined = set(mine), "\n".join(mine)
+        lost = [l for l in _authored_forms(canon) if l not in have and l.strip() not in joined
+                and not NOTE_LINE_RE.match(l)]
+        if not lost:
+            return None
+        _, base, _ = git(["merge-base", CANONICAL_REF, "HEAD"])
+        unseen = _split_by_seen(doc, doc.name, CANONICAL_REF, lost, base=base, mine=mine)[1]
+    except Exception:
+        return None
+    if not unseen:
+        return None
+    return "it lacks %d line%s that reached %s after this copy was taken. First: %s" % (
+        len(unseen), "" if len(unseen) == 1 else "s", CANONICAL_REF, unseen[0].strip()[:120])
+
+
+def refuse_if_stale_copy(doc, verb, allowed):
+    """True when the caller must stop: the doc on disk is older than main. Prints why, and what
+    to run instead."""
+    why = None if allowed else stale_copy_reason(doc)
+    if not why:
+        return False
+    print("[REFUSE] %s WRITES, and %s on disk is an old copy: %s" % (verb, doc.name, why),
+          file=sys.stderr)
+    print("         Nothing was written. Work in a worktree at the ref:\n"
+          "           git -C %s worktree add --detach /tmp/od %s\n"
+          "           cd /tmp/od   # then run the same `%s` there\n"
+          "         Did you remove those on purpose, or must it be this copy? Add --allow-stale."
+          % (doc.parent, CANONICAL_REF, verb), file=sys.stderr)
+    return True
+
+
 def _advance_plain_checkout(base):
     """Never overwrites anything: a landed file is
     staged only when the copy on disk is byte-identical to the landed one, and git refuses the merge
@@ -203,7 +408,7 @@ def _advance_plain_checkout(base):
     return "left where it was (%s)" % ((err or "git refused").splitlines()[0][:90])
 
 
-def _write_landed(path, data):
+def _write_landed(path, data, judged=None):
     """Write landed bytes into the shared checkout. Returns the attempt that succeeded.
     """
     try:
@@ -214,6 +419,8 @@ def _write_landed(path, data):
     if writer is None:
         Path(path).write_bytes(data)
         return 1
+    if judged is not None and hasattr(_deliver, "ChangedMeanwhile"):
+        return writer(path, data, judged=judged)
     return writer(path, data)
 
 
@@ -352,6 +559,25 @@ def _deliver_landed_files():
         print("  deliver: skipped - %s: %s" % (type(e).__name__, str(e)[:200]))
 
 
+def _copy_differs(base, name, ref):
+    """(exit code, git's error) of `git diff --quiet ref -- name` in `base`, run on a copy of the
+    index. 0 the same, 1 different, anything else git could not say."""
+    rc, index, _ = git(["rev-parse", "--git-path", "index"], cwd=base)
+    with tempfile.TemporaryDirectory(prefix="orchdoc-index-") as tmp:
+        env = None
+        try:
+            if rc == 0:
+                copy = os.path.join(tmp, "index")
+                shutil.copy2(os.path.join(str(base), index), copy)
+                env = dict(os.environ, GIT_INDEX_FILE=copy)
+        except OSError:
+            pass                    # no index to copy: compare against the real one
+        p = subprocess.run(["git", "-C", str(base), "diff", "--quiet", ref, "--", name], env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, creationflags=flags())
+    return p.returncode, p.stderr.strip()
+
+
 def _report_delivery(doc):
     """Does the copy the human actually opens match what just landed? Say so either way.
     """
@@ -371,12 +597,37 @@ def _report_delivery(doc):
     if disk.strip() == landed.strip():
         print("  DELIVERED. The copy the human reads at %s is byte-identical." % reader)
         return
+    try:
+        _waits = getattr(_deliver_module(), "queued_reader_job", None)
+    except Exception:
+        _waits = None
+    if _waits and _waits(str(base), doc.name) is not False:
+        print("  NOT DELIVERED YET: a change the human made to %s in %s is still waiting to land, and"
+              % (doc.name, base))
+        print("     that copy is refreshed when it has landed.")
+        return
 
     if doc.resolve() != reader.resolve():
-        _stale_not_unique = False
+        _dm, _stat = None, None
+        try:
+            _judged = reader.read_bytes()
+        except OSError:
+            _judged = None
+        try:
+            _dm = _deliver_module()
+            _past = _dm._is_a_past_version_fast(base, doc.name, ref=CANONICAL_REF) if _dm else False
+        except Exception:
+            _dm, _past = None, False
+        if _past and _past is not True:
+            print("  %s in %s differs from a landed version only in %s, so deliver.py"
+                  % (doc.name, base,
+                     "note acks" if _past == "acks" else "text that has landed already"))
+            print("     writes the landed copy over it; its run log names what it replaced.")
+            return
+        _stale_not_unique = bool(_past)
         _rc_h2, _disk_sha, _ = git(["hash-object", "--path", doc.name, str(reader)])
         _disk_sha = _disk_sha.strip()
-        if _disk_sha:
+        if _disk_sha and not _stale_not_unique and _dm is None:
             _rc_l, _hist, _ = git(["rev-list", "--max-count=500", CANONICAL_REF, "--",
                                    doc.name], cwd=base)
             for _sha in (_hist.split() if _rc_l == 0 else []):
@@ -388,8 +639,7 @@ def _report_delivery(doc):
         _uncommitted = False
         _unanswerable = ""
         try:
-            _rc_d, _diff, _err_d = git(["diff", "--quiet", "%s" % CANONICAL_REF, "--",
-                                        doc.name], cwd=base)
+            _rc_d, _err_d = _copy_differs(base, doc.name, CANONICAL_REF)
             if _rc_d in (0, 1):
                 _uncommitted = (_rc_d == 1 and not _stale_not_unique)
             else:
@@ -408,17 +658,6 @@ def _report_delivery(doc):
             print("       git -C %s diff %s -- %s" % (base, CANONICAL_REF, doc.name))
             return
         if _uncommitted:
-            try:
-                _dm = _deliver_module()
-                _acks_only = bool(_dm is not None and hasattr(_dm, "_ack_only_match")
-                                  and _dm._ack_only_match(base, doc.name, ref=CANONICAL_REF))
-            except Exception:
-                _acks_only = False
-            if _acks_only:
-                print("  %s in %s differs from a landed version only in note acks, so deliver.py"
-                      % (doc.name, base))
-                print("     writes the landed copy over it; its run log names the acks it replaced.")
-                return
             print("  \u26d4 NOT DELIVERED, ON PURPOSE. %s in %s differs from the canonical ref"
                   % (doc.name, base))
             print("     and may hold work that is on NO ref - which gate 1 cannot see, because")
@@ -434,12 +673,32 @@ def _report_delivery(doc):
                              "%s:%s" % (CANONICAL_REF, doc.name)],
                             capture_output=True, timeout=60, creationflags=flags())
         if _p.returncode == 0:
+            _held = _lock(reader)
             try:
-                _tries = _write_landed(reader, _p.stdout)
+                _held.__enter__()
+            except SystemExit:
+                print("  \u26a0\ufe0f NOT DELIVERED. %s is locked by another orchdoc command, so"
+                      % reader)
+                print("     nothing was written over it. The next delivery checks it again.")
+                return
+            try:
+                _key = getattr(_dm, "_stat_key", None)
+                _stat = _key(reader) if _key else None
+                if reader.read_bytes() != _judged:
+                    print("  \u26a0\ufe0f NOT DELIVERED. %s changed while it was being checked, so"
+                          % reader)
+                    print("     nothing was written over it. The next delivery checks it again.")
+                    return
+                _tries = _write_landed(reader, _p.stdout, _stat)
                 _rc_v, _now, _ = git(["hash-object", "--path", doc.name, str(reader)])
                 if _rc_v == 0 and _now.strip() == landed.strip():
                     print("  DELIVERED. Wrote the landed copy to %s%s"
                           % (reader, "" if _tries == 1 else " (on try %d)" % _tries))
+                    _rc_o, _head, _ = git(["rev-parse", "HEAD:" + doc.name], cwd=base)
+                    if (_rc_o == 0 and _disk_sha and _head.strip() != _disk_sha
+                            and git(["cat-file", "-e", _disk_sha], cwd=base)[0] == 0):
+                        print("     It held an old copy that was not HEAD's; `git show %s` prints"
+                              " it." % _disk_sha)
                 else:
                     print("  \u26a0\ufe0f WROTE %s but it does not hash to what landed."
                           % reader)
@@ -447,6 +706,12 @@ def _report_delivery(doc):
                 return
             except OSError as e:
                 print("  \u26a0\ufe0f could not write the reader's copy: %s" % e)
+            except getattr(_dm, "ChangedMeanwhile", ()):
+                print("  \u26a0\ufe0f NOT DELIVERED. %s changed while it was being written, so it"
+                      " was left." % reader)
+                return
+            finally:
+                _held.__exit__(None, None, None)
     print("  ⛔ NOT DELIVERED. %s on the human's disk DIFFERS from what just landed." % doc.name)
     print("     The human is reading something else. Point them at the landed version, or")
     print("     reconcile their copy - do NOT assume 'it is on main' reached them.")

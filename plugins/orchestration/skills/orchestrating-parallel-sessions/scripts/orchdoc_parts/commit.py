@@ -1,57 +1,29 @@
 # orchdoc part "commit": lines moved unchanged from orchdoc.py, run there by _include("commit"); not importable alone.
 
 
-_DRY_RUN_TEXT = {}
-_PATH_READ_TEXT = pathlib.Path.read_text
-
-
 def _dry_key(p):
     return os.path.normcase(os.path.abspath(str(p)))
 
 
-def _read_text_dry_aware(self, *a, **kw):
-    """`Path.read_text`, except that a doc a dry run holds in memory reads as that text."""
-    if _DRY_RUN_TEXT:
-        t = _DRY_RUN_TEXT.get(_dry_key(self))
-        if t is not None:
-            return t
-    return _PATH_READ_TEXT(self, *a, **kw)
-
-
-def _dry_run_text(doc):
-    """-> the setter.
-
-    A dry run of `commit` computes the meta refresh and the auto-archive without writing the
-    doc, and the gates after them read the doc through many helpers (`check_doc`, the classifier,
-    the stale and box splitters, B1, the needle hints), each with its own `read_text`. Serving
-    the text here keeps one reading of the doc for all of them, instead of a text argument
-    threaded through each. Only `read_text` of this one path is served; `read_bytes`, `open` and
-    `stat` still see the file. `cmd_commit` clears it on every return (`_dry_run_text_clear`).
+class _DryRunDoc(type(pathlib.Path())):
     """
-    pathlib.Path.read_text = _read_text_dry_aware
-    key = _dry_key(doc)
+    A dry run of `commit` computes the meta refresh and the auto-archive without writing the
+    doc, and `cold-verify` judges a doc before and after a move. The gates after them read the
+    doc through many helpers, each with its own `read_text`. The command passes this object as
+    the doc, so those helpers read the text being judged and nothing else in the process does:
+    a plain path to the same file still reads the file. `read_bytes`, `open` and `stat` see the
+    file here too. A helper that needs a path uses `_doc_path(doc)`; `Path(str(doc))` would
+    read the file.
+    """
+    dry_text = None
 
-    def _set(text):
-        _DRY_RUN_TEXT[key] = text
-    return _set
+    def read_text(self, *a, **kw):
+        return super().read_text(*a, **kw) if self.dry_text is None else self.dry_text
 
-
-def _dry_run_text_clear():
-    _DRY_RUN_TEXT.clear()
-    if pathlib.Path.read_text is _read_text_dry_aware:
-        pathlib.Path.read_text = _PATH_READ_TEXT
-
-
-def _clears_dry_run_text(fn):
-    import functools as _ft
-
-    @_ft.wraps(fn)
-    def _run(*a, **kw):
-        try:
-            return fn(*a, **kw)
-        finally:
-            _dry_run_text_clear()
-    return _run
+    def resolve(self, *a, **kw):
+        p = type(self)(str(super().resolve(*a, **kw)))
+        p.dry_text = self.dry_text
+        return p
 
 
 class _GateClock:
@@ -82,6 +54,14 @@ class _GateClock:
 _GATES = _GateClock()
 
 
+MAX_PUSHES = 20
+#: ...and how many pushes in a row may fail while main stands still. That is no race, so it is
+#: not worth 20 tries.
+MAX_STILL_PUSHES = 5
+#: The random wait, in seconds, after a failed push, so two landings do not race in step.
+PUSH_WAIT_S = (0.2, 1.5)
+
+
 def _times_the_gates(fn):
     """Decorator: a fresh `_GATES` clock for the run, and its last stage closed on every return."""
     import functools as _ft
@@ -97,29 +77,108 @@ def _times_the_gates(fn):
     return _timed
 
 
-def gate0_findings(doc, canon_text, ref=None, old_lines=False, classify=True, say=print):
+# The override stamps the running `commit` wrote to disk: {_dry_key(doc): (doc, [line, ...])}.
+_RUN_STAMPS = {}
+
+
+def _takes_back_its_stamps(fn):
+    """
+    The stamp says a gate was overridden for a landing. Left in the copy by a refused run, it
+    landed with the next one, which had overridden nothing, and each retry added another. A run
+    that cannot tell whether its push reached the ref clears `_RUN_STAMPS`, so its stamp stays."""
+    import functools as _ft
+
+    @_ft.wraps(fn)
+    def _run(*a, **kw):
+        _RUN_STAMPS.clear()
+        rc = fn(*a, **kw)
+        if rc:
+            for doc, stamps in list(_RUN_STAMPS.values()):
+                _drop_stamps(doc, stamps)
+        _RUN_STAMPS.clear()
+        return rc
+    return _run
+
+
+def _drop_stamps(doc, stamps):
+    """Take exactly `stamps` back out of the copy on disk, each with the blank line written above
+    it. Never raises: a stamp that stays is what happened before."""
+    try:
+        with _lock(doc):
+            txt = new = doc.read_text(encoding="utf-8")
+            for s in stamps:
+                new = new.replace("\n\n" + s + "\n", "\n", 1)
+            if new != txt:
+                write_for_reader(doc, new, expect=txt)
+                print("  [override] this run landed nothing, so its override stamp is taken back"
+                      " out of %s." % doc.name)
+    except (OSError, UnicodeDecodeError, DocPathError, SystemExit) as e:
+        print("  [override] the override stamp of this run stays in %s (%s)." % (doc.name, e))
+
+
+def preflight_codes():
+    """E-DECIDESELF and E-SYNCASK are not here: they come from the second reader, which only
+    `commit` and `add` run."""
+    return (set(landing_scoped_codes()) | set(ASK_SHAPE_CODES)
+            | {"E-IDORDER", "E-NOTOWNERS", "E-STRICTCLAIM", "E-PRELABEL", "E-BURIEDASK",
+               "E-WAKESOTHERS"})
+
+
+def preflight_findings(doc, canon_text, deferred=None):
+    """`deferred`, a list, gets the findings gate 0 would only note.
+    """
+    out = gate0_findings(doc, canon_text, classify=False, say=lambda s: None,
+                         codes=preflight_codes())
+    if deferred is not None:
+        deferred.extend(out[3])
+    return out[0]
+
+
+def _print_deferred(deferred):
+    """One line for each code gate 0 found only in what this landing did not change."""
+    for _dc in sorted({f.code for f in deferred}):
+        _dn = [f for f in deferred if f.code == _dc]
+        if _dc in ASK_SHAPE_CODES:
+            print("  [note] %s on %d ask%s this landing did not change or that is a to-do step (not blocking; see "
+                  "`orchdoc.py check`): %s"
+                  % (_dc, len(_dn), "" if len(_dn) == 1 else "s",
+                     ", ".join(sorted({f.msg.split(None, 1)[0] for f in _dn}))))
+            continue
+        print("  [note] %s on %d entr%s this landing did not edit (not blocking; "
+              "see `orchdoc.py check`)" % (_dc, len(_dn), "y" if len(_dn) == 1 else "ies"))
+
+
+def gate0_findings(doc, canon_text, ref=None, old_lines=False, classify=True, say=print,
+                   codes=None):
     """Gate 0 of `commit`, as one function: (blocking findings, the text checked, deferred
     E-STALEPROSE findings, other deferred findings).
-
-    `canon_text`: the doc on the canonical ref (the splits compare entries with it). `ref`: the
-    git ref the second reader reads the old asks from (default CANONICAL_REF); `old_lines`, when
-    not False, gives those lines directly instead (None: git could not say). `classify` False
-    skips the second reader; `cold-verify` keeps it on, and it runs only for asks this landing
-    adds or edits, cached by text hash, so `commit` after `cold-verify` asks the model nothing
-    new. The doc is read through `Path.read_text`, so a dry run's in-memory text is what is
-    judged."""
+    """
     # Only the codes kept below are asked for, so `check_doc` skips the slow blocks that can emit
     # nothing else (the same narrowing `check --codes` uses).
-    global CHECK_ONLY
-    _prev_only = CHECK_ONLY
-    CHECK_ONLY = set(BLOCKING) | set(LANDING_BLOCKING)
+    global CHECK_ONLY, CHECK_IDS
+    _prev_only, _prev_ids = CHECK_ONLY, CHECK_IDS
+    CHECK_ONLY = codes or (set(BLOCKING) | set(LANDING_BLOCKING) | set(LANDING_WARN))
+    if codes:
+        try:
+            _mine = doc.read_text(encoding="utf-8")
+            _same = {i for _l, i in unedited_entries(_mine, canon_text, doc=doc)}
+            CHECK_IDS = {e["id"] for e in parse_entries(_mine.splitlines(), doc=doc)[0]} - _same
+        except Exception:                   # every entry counts as edited, as in the splits
+            CHECK_IDS = None
     _g0_text = []
     try:
         _all_findings = check_doc(doc, text_out=_g0_text)
     finally:
-        CHECK_ONLY = _prev_only
+        CHECK_ONLY, CHECK_IDS = _prev_only, _prev_ids
+    say_unread_creation_times(say)
     _g0_text = _g0_text[0] if _g0_text else None
-    findings = [f for f in _all_findings if f.code in BLOCKING or f.code in LANDING_BLOCKING]
+    findings = [f for f in _all_findings if (f.code in BLOCKING or f.code in LANDING_BLOCKING)
+                and (not codes or f.code in codes)]
+    _warns = [f for f in _all_findings if f.code in LANDING_WARN]
+    for f in _warns[:10]:
+        say("  [WARN]   %-18s L%d %s" % (f.code, f.line, f.msg[:160]))
+    if len(_warns) > 10:
+        say("  [WARN]   and %d more; `orchdoc.py check` lists the counts" % (len(_warns) - 10))
     if classify:
         try:
             if old_lines is False:
@@ -134,11 +193,54 @@ def gate0_findings(doc, canon_text, ref=None, old_lines=False, classify=True, sa
         doc, findings, canon_text, mine_txt=_g0_text)
     findings, _deferred_nobox = split_unedited(
         doc, findings, canon_text,
-        LANDING_BLOCKING - {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"}, mine_txt=_g0_text)
+        LANDING_BLOCKING - LINE_SCOPED_CODES - LENGTH_CODES
+        - {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK", "E-ASKELSEWHERE", "W-UNIDENTIFIED"},
+        mine_txt=_g0_text)
     findings, _deferred_noappr = split_unedited(
-        doc, findings, canon_text, {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK"},
+        doc, findings, canon_text,
+        {"E-NOAPPROVE", "E-NOSTATUSALL", "E-STUBASK", "E-ASKELSEWHERE"},
         norm=noapprove_norm, mine_txt=_g0_text)
-    return findings, _g0_text, _deferred_stale, list(_deferred_nobox) + list(_deferred_noappr)
+    findings, _deferred_head = split_old_unidentified(findings, _g0_text, canon_text)
+    findings, _deferred_lines = split_old_lines(findings, _g0_text, canon_text)
+    findings, _deferred_long = length_gate(findings, _g0_text, canon_text, doc, say)
+    findings, _deferred_asks = split_old_asks(doc, findings, canon_text, _g0_text)
+    findings, _old_order = split_old_order(findings, _g0_text, canon_text, doc)
+    for f in _old_order:
+        say("  [note] E-IDORDER, there before this landing and not refused: %s. Fix: %s"
+            % (f.msg[:200], f.detail.split("   (")[0]))
+    return (findings, _g0_text, _deferred_stale, list(_deferred_nobox) + list(_deferred_noappr)
+            + list(_deferred_head) + list(_deferred_lines) + list(_deferred_long)
+            + list(_deferred_asks))
+
+
+def _print_gate0_refusal(args, doc, findings, gate="gate 0"):
+    """Record and print a refusal of gate 0, or of the pre-flight that runs part of it first."""
+    try:
+        _refused_lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        _refused_lines = None
+    log_refusal(doc, findings, _refused_lines)
+    print("  [REFUSE] %s - %d blocking finding(s). Nothing was pushed."
+          % (gate, len(findings)))
+    for f in findings[:8]:
+        print("           %-18s %s %s"
+              % (f.code, ("L%d" % f.line) if f.line else "doc", f.msg[:78]))
+    if len(findings) > 8:
+        print("           ... and %d more - orchdoc.py check --doc %s"
+              % (len(findings) - 8, args.doc))
+    print_wakes_refusal([f for f in findings if f.code == "E-WAKESOTHERS"])
+    print_prelabel_refusal([f for f in findings if f.code == "E-PRELABEL"])
+    print_buried_ask_refusal([f for f in findings if f.code == "E-BURIEDASK"])
+    print_notowners_refusal([f for f in findings
+                            if f.code in ("E-NOTOWNERS", "E-DECIDESELF", "E-SYNCASK")])
+    print_copy_guard_remedies(findings)
+    print()
+    print("  Fix them, or land anyway WITH A WRITTEN REASON:")
+    print("    orchdoc.py commit --doc %s --commit \\" % args.doc)
+    print("      --override %s \\"
+          % ",".join(sorted(set(f.code for f in findings))))
+    print("      --because \"<each entry id it fired on, and why this must land before it "
+          "is clean, %d+ chars>\"" % MIN_ATTESTATION_CHARS)
 
 
 def _message_intents(message, expect, doc_text):
@@ -157,8 +259,34 @@ def _message_intents(message, expect, doc_text):
     return intents
 
 
-@_clears_dry_run_text
 @_times_the_gates
+def _unseen_reasons(doc, rel, ref, unseen, base, mine):
+    """[(sentence, [line, ...])]: why gate 1 counts each of `unseen` as never in this copy."""
+    me = running_orchestrator() or doc_owner_id(doc)
+    other = _added_after_base(rel, ref, base, me)
+    own = _own_lines_not_in_copy(rel, ref, base, me, mine)
+    groups = {"other": [], "own": [], "stamp": [], "time": [], "unread": []}
+    for l in unseen:
+        t = l.strip()
+        m = re.search(r"\*\*Attested-by:\*\*\s*(o\d+)\b", l)
+        groups["unread" if other is None or own is None else
+               "other" if t in other else
+               "own" if t in own else
+               "stamp" if m and m.group(1).lower() != (me or "").lower() else
+               "time"].append(l)
+    say = {
+        "other": "added after your copy was taken, by a commit of another orchestrator, of one of "
+                 "its lanes, or of the Reader",
+        "own": "added after your copy was taken by another session or lane of %s: your copy holds "
+               "no line of that commit" % (me or "yours"),
+        "stamp": "a review stamp another orchestrator wrote",
+        "time": "on %s only since your copy was last written" % ref,
+        "unread": "git could not say when they reached %s, so they count as never in your copy"
+                  % ref}
+    return [(say[k], v) for k, v in groups.items() if v]
+
+
+@_takes_back_its_stamps
 def cmd_commit(args):
     """
     Land ONE OrchDoc on the canonical ref, safely, from a dirty shared working tree.
@@ -204,26 +332,29 @@ def cmd_commit(args):
               % _stale.replace("\n", "\n           "), file=sys.stderr)
         return 1
 
+    _edit = _EditTime(doc)
     if args.dry_run:
-        _dry = _dry_run_text(doc)
+        doc = _DryRunDoc(str(doc))
         _dry_new = meta_refreshed_text(doc, doc.read_text(encoding="utf-8", errors="replace"),
                                        landing_now=True)
         if _dry_new is not None:
-            _dry(_dry_new)
+            doc.dry_text = _dry_new
             print("           meta block refreshed from the commit log in memory (dry run: the"
                   " doc is not written).")
     elif refresh_meta(doc, landing_now=True):
         print("           meta block refreshed from the commit log before landing.")
 
     try:
-        _ns = argparse.Namespace(doc=args.doc, dry_run=bool(args.dry_run),
+        _ns = argparse.Namespace(doc=doc if args.dry_run else args.doc, dry_run=bool(args.dry_run),
                                  into="RESOLVED - kept for the record",
                                  not_mine=getattr(args, "not_mine", False), text_out=[])
         cmd_archive(_ns)
         if args.dry_run and _ns.text_out:
-            _dry(_ns.text_out[-1])
+            doc.dry_text = _ns.text_out[-1]
     except Exception as _e:                    # never let tidy-up block a landing
         print("           [note] auto-archive skipped: %s" % _e)
+    if not args.dry_run:
+        _edit.keep()
 
     print("           landing your WORKING-TREE copy (%d lines), not HEAD - make sure it"
           % len(doc.read_text(encoding="utf-8", errors="replace").splitlines()))
@@ -232,13 +363,12 @@ def cmd_commit(args):
 
     _GATES.mark("order pre-check (E-IDORDER only)")
     if "E-IDORDER" not in {c.strip().upper() for c in (args.override or "").split(",")}:
-        global CHECK_ONLY
-        _prev_only_pre = CHECK_ONLY
-        CHECK_ONLY = {"E-IDORDER"}
-        try:
-            _pre_order = [f for f in check_doc(doc) if f.code == "E-IDORDER"]
-        finally:
-            CHECK_ONLY = _prev_only_pre
+        _pre_order = id_order_of_doc(doc)
+        if _pre_order:
+            _rc_o, _canon_o, _ = git(["show", "%s:%s" % (pinned, rel)])
+            _pre_order = split_old_order(
+                _pre_order, doc.read_text(encoding="utf-8", errors="replace"),
+                _canon_o if _rc_o == 0 else "", doc)[0]
         if _pre_order:
             _pre_lines = None
             try:
@@ -246,10 +376,10 @@ def cmd_commit(args):
             except (OSError, UnicodeDecodeError):
                 pass
             log_refusal(doc, _pre_order, _pre_lines)
-            print("  [REFUSE] E-IDORDER - %d out-of-order entr%s, found before gate 0 ran. "
-                  "Nothing was pushed." % (len(_pre_order), "y" if len(_pre_order) == 1 else "ies"))
-            for f in _pre_order[:8]:
-                print("           %-18s L%d %s" % (f.code, f.line, f.msg[:78]))
+            print("  [REFUSE] E-IDORDER - this landing puts entries out of number order, found "
+                  "before gate 0 ran. Nothing was pushed.")
+            for f in _pre_order:
+                print("           L%d %s" % (f.line, f.msg[:300]))
             print("  NOT LANDED. Fix the order: orchdoc.py reorder --doc %s --commit, then run "
                   "this again." % args.doc)
             return 1
@@ -264,15 +394,29 @@ def cmd_commit(args):
               "`D9905`.")
         print("  NOT LANDED. Nothing was pushed.")
         return 1
-    _GATES.mark("gate 0 (every invariant)")
+    _GATES.mark("pre-flight (the entries this landing edits)")
     _rc_w, _canon_w, _ = git(["show", "%s:%s" % (pinned, rel)])
+    _over = {c.strip().upper() for c in (args.override or "").split(",") if c.strip()}
+    _no_such = sorted(_over - set(BLOCKING) - set(LANDING_BLOCKING) - GATE_OVERRIDE_CODES)
+    if _no_such:                # a mistyped code is named first, before a list of other faults
+        print("  REFUSED - `--override %s`: no check that refuses a landing has that code. Use the "
+              "CODE, not the label a message printed. Nothing was written." % ",".join(_no_such),
+              file=sys.stderr)
+        return 1
+    _pre_old = []
+    _pre = [f for f in preflight_findings(doc, _canon_w if _rc_w == 0 else "", _pre_old)
+            if f.code not in _over]
+    if _pre:
+        _print_deferred(_pre_old)
+        _print_gate0_refusal(args, doc, _pre, "pre-flight")
+        print("  The rest of gate 0 has not run. See this list again in seconds: "
+              "orchdoc.py check --doc %s --edited" % args.doc)
+        return 1
+    _GATES.mark("gate 0 (every invariant)")
     findings, _g0_text, _deferred_stale, _deferred_nobox = gate0_findings(
         doc, _canon_w if _rc_w == 0 else "")
     _lands_text = _g0_text
-    for _dc in sorted({f.code for f in _deferred_nobox}):
-        _dn = [f for f in _deferred_nobox if f.code == _dc]
-        print("  [note] %s on %d entr%s this landing did not edit (not blocking; "
-              "see `orchdoc.py check`)" % (_dc, len(_dn), "y" if len(_dn) == 1 else "ies"))
+    _print_deferred(_deferred_nobox)
     if _deferred_stale:
         _ids = []
         for _f in _deferred_stale:
@@ -329,45 +473,24 @@ def cmd_commit(args):
                 print("  [override] %s would be recorded by %s (DRY RUN - not written)."
                       % (_code, who))
                 continue
-            txt = doc.read_text(encoding="utf-8")
-            if stamp.split("-->")[0] not in txt:
-                # `expect=txt` because this is a read-modify-write like any other: the window
-                # is small, but a landing inside it would be ERASED rather than merged over,
-                # and an override stamp is the one line that records why a gate was bypassed.
-                write_doc(doc, txt.rstrip("\n") + "\n\n" + stamp + "\n", expect=txt)
+            with _lock(doc):
+                txt = doc.read_text(encoding="utf-8")
+                if stamp.split("-->")[0] not in txt:
+                    # `expect=txt` because this is a read-modify-write like any other: the window
+                    # is small, but a landing inside it would be ERASED rather than merged over,
+                    # and an override stamp is the one line that records why a gate was bypassed.
+                    write_doc(doc, txt.rstrip("\n") + "\n\n" + stamp + "\n", expect=txt)
+                    _RUN_STAMPS.setdefault(_dry_key(doc), (doc, []))[1].append(stamp)
             if _lands_text is not None and stamp.split("-->")[0] not in _lands_text:
                 _lands_text = _lands_text.rstrip("\n") + "\n\n" + stamp + "\n"
             print("  [override] %s recorded by %s - it will surface in every later check."
                   % (_code, who))
         findings = [f for f in findings if f.code not in _asked]
+        if not args.dry_run:
+            _edit.keep()
 
     if findings:
-        try:
-            _refused_lines = doc.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            _refused_lines = None
-        log_refusal(doc, findings, _refused_lines)
-        print("  [REFUSE] gate 0 - %d blocking finding(s). Nothing was pushed."
-              % len(findings))
-        for f in findings[:8]:
-            print("           %-18s %s %s"
-                  % (f.code, ("L%d" % f.line) if f.line else "doc", f.msg[:78]))
-        if len(findings) > 8:
-            print("           ... and %d more - orchdoc.py check --doc %s"
-                  % (len(findings) - 8, args.doc))
-        print_wakes_refusal([f for f in findings if f.code == "E-WAKESOTHERS"])
-        print_prelabel_refusal([f for f in findings if f.code == "E-PRELABEL"])
-        print_buried_ask_refusal([f for f in findings if f.code == "E-BURIEDASK"])
-        print_notowners_refusal([f for f in findings
-                                if f.code in ("E-NOTOWNERS", "E-DECIDESELF", "E-SYNCASK")])
-        print_copy_guard_remedies(findings)
-        print()
-        print("  Fix them, or land anyway WITH A WRITTEN REASON:")
-        print("    orchdoc.py commit --doc %s --commit \\" % args.doc)
-        print("      --override %s \\"
-              % ",".join(sorted(set(f.code for f in findings))))
-        print("      --because \"<each entry id it fired on, and why this must land before it "
-              "is clean, %d+ chars>\"" % MIN_ATTESTATION_CHARS)
+        _print_gate0_refusal(args, doc, findings)
         return 1
     print("  [ok] gate 0 - no blocking findings")
     print_needle_hints(doc, entries_changed_since(doc, rel, ref))
@@ -401,6 +524,7 @@ def cmd_commit(args):
         return out
 
     _B1_LANDS.pop(_dry_key(doc), None)
+    _B1_DISK.pop(_dry_key(doc), None)
     if not args.dry_run and _lands_text is not None:
         _B1_GATED[_dry_key(doc)] = _lands_text
     try:
@@ -409,12 +533,15 @@ def cmd_commit(args):
     finally:
         _B1_GATED.pop(_dry_key(doc), None)
         _b1_lands = _B1_LANDS.pop(_dry_key(doc), None)
+        _b1_disk = _B1_DISK.pop(_dry_key(doc), None)
+    if not args.dry_run:
+        _edit.keep()
     if not _b1_ok:
         return 1
     if _b1_lands is not None:
         _lands_text = _b1_lands
     if _b1_dry_text is None and args.dry_run:
-        _b1_dry_text = _DRY_RUN_TEXT.get(_dry_key(doc))
+        _b1_dry_text = doc.dry_text
     if _b1_dry_text is not None:
         # A dry run writes nothing, so the merged text is hashed from memory instead.
         _rc_h, _doc_blob, _e_h = _hash_text(_b1_dry_text, rel)
@@ -427,7 +554,7 @@ def cmd_commit(args):
             _disk_now = doc.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             _disk_now = None
-        if _disk_now != _lands_text:
+        if _disk_now != _lands_text and (_b1_disk is None or _disk_now != _b1_disk):
             print("  [note] %s changed on disk after gate 0 read it. This landing holds the text"
                   " the gates checked;" % doc.name)
             print("         the later change stays on disk, not landed, and the next landing"
@@ -497,24 +624,45 @@ def cmd_commit(args):
         if _kept:
             print("  [ok] gate 1 - %d line(s) moved to %s, unchanged" % (len(_kept), cold_rel(doc)))
             lost = [l for l in lost if l not in _cold_l]
-    if lost and (set(override_codes) & GATE_OVERRIDE_CODES):
-        print("  [override] gate 1 reconciliation recorded by %s - %d reworded line(s)"
-              % (actor_for(doc), len(lost)))
-        for l in lost[:6]:
-            print("             was: %s" % l.strip()[:88])
-        lost = []
+    reword = bool(lost) and "GATE1-REWORD" in override_codes
     seen, unseen = lost, []
     if lost:
-        seen, unseen = _split_by_seen(doc, rel, pinned, lost, base=base, mine=mine_l)
+        seen, unseen = _split_by_seen(doc, rel, pinned, lost, base=base, mine=mine_l,
+                                      edited_ns=_edit.ns)
+        _gone = [] if reword else entries_missing_from(canon_txt, _mine_txt, doc)
+        if _gone:
+            print("  [REFUSE] gate 1 - landing this would remove %d entr%s from %s: %s"
+                  % (len(_gone), "y" if len(_gone) == 1 else "ies", ref, ", ".join(_gone[:12])))
+            print("           Your copy is older than %s, or the entry was deleted by hand." % ref)
+            print("           An old copy: git diff %s -- %s, then redo the edit on a fresh one."
+                  % (ref, rel))
+            print("           A deletion on purpose: --override GATE1-REWORD --because \"<why>\"")
+            return 1
+    if reword:
+        print("  [override] gate 1 reconciliation recorded by %s - %d line(s) leave %s: %d your "
+              "copy had, %d it NEVER had" % (actor_for(doc), len(lost), ref, len(seen),
+                                             len(unseen)))
+        for l in seen[:6]:
+            print("             was: %s" % l.strip()[:88])
+        if unseen:
+            print("           [WARN] not a reword - this landing deletes lines that were "
+                  "never in your copy:")
+            for why, ls in _unseen_reasons(doc, rel, pinned, unseen, base, mine_l):
+                print("           %d %s:" % (len(ls), why))
+                for l in ls[:20]:
+                    print("             - %s" % l.strip()[:88])
+                if len(ls) > 20:
+                    print("             and %d more" % (len(ls) - 20))
+            print("           Put back any that should stay: git show %s:%s" % (pinned[:10], rel))
+        lost, seen, unseen = [], [], []
     if unseen:
-        print("  [REFUSE] gate 1 - landing this would remove %d line(s) that reached %s after"
+        print("  [REFUSE] gate 1 - landing this would remove %d line(s) on %s that your copy"
               % (len(unseen), ref))
-        print("           your copy was taken: added since your checkout's merge-base by a")
-        print("           commit known to be someone else's, or after the file was last")
-        print("           written. You never had them, so this is a stale copy or someone")
-        print("           else's work - not a rewrite. First:")
-        for l in unseen[:5]:
-            print("             - %s" % l.strip()[:88])
+        print("           never had, so this is a stale copy and not a rewrite:")
+        for why, ls in _unseen_reasons(doc, rel, pinned, unseen, base, mine_l):
+            print("           %d %s:" % (len(ls), why))
+            for l in ls[:5]:
+                print("             - %s" % l.strip()[:88])
         print("           Reconcile:  git diff %s -- %s" % (ref, rel))
         print("           Then re-read the file and redo the edit on top of it.")
         return 1
@@ -540,12 +688,35 @@ def cmd_commit(args):
         print("           the gate holding you to the move you said you made.")
         print()
         print("           Genuinely a rewrite? --override %s --because \"<why>\""
-              % sorted(GATE_OVERRIDE_CODES)[0])
+              % "GATE1-REWORD")
         return 1
     print("  [ok] gate 1 - every line on %s survives; landing is additive and can"
           % ref)
     print("       revert nobody%s"
           % ("" if not base else " (merge-base %s)" % base[:8]))
+
+    _canon_set, _canon_joined = set(l.strip() for l in canon_lines), "\n".join(canon_lines)
+    _extra = [l for l in mine_l if l.strip() not in _canon_set and l.strip() not in _canon_joined
+              and not NOTE_LINE_RE.match(l)] if canon_lines else []
+    _undone = _put_back_by_copy(rel, pinned, _extra, base=base, edited_ns=_edit.ns)
+    if _undone is None:
+        print("  [REFUSE] could not read what was removed from %s on %s since your copy was"
+              % (rel, ref))
+        print("           taken, so this cannot say whether landing puts any of it back. Re-run.")
+        return 1
+    if _undone and "GATE1-REWORD" in override_codes:
+        print("  [override] %d line(s) removed on %s are put back by this landing, recorded by %s"
+              % (len(_undone), ref, actor_for(doc)))
+    elif _undone:
+        print("  [REFUSE] landing this would put back %d line(s) that were removed on %s after"
+              % (len(_undone), ref))
+        print("           your copy was taken. First:")
+        for l in _undone[:5]:
+            print("             + %s" % l.strip()[:88])
+        print("           See who removed them:  git log -p -- %s   then take them out of your"
+              " copy." % rel)
+        print("           They belong there after all:  --override GATE1-REWORD --because \"<why>\"")
+        return 1
 
     _GATES.mark("gates 1b and 1c (stamps on new entries and rulings)")
     try:
@@ -580,7 +751,7 @@ def cmd_commit(args):
         print("           --override E-DAYONLYOPENED --because \"<whose item, and why the time",
               file=sys.stderr)
         print("           cannot be recovered>\"", file=sys.stderr)
-        if "E-DAYONLYOPENED" not in (getattr(args, "override", None) or []):
+        if "E-DAYONLYOPENED" not in override_codes:
             return 1
         print("  [override] E-DAYONLYOPENED recorded - the entr(ies) stay date-only.")
 
@@ -624,7 +795,7 @@ def cmd_commit(args):
         print("           --override E-DAYONLYRULING --because \"<whose ruling, and why the",
               file=sys.stderr)
         print("           time cannot be recovered>\"", file=sys.stderr)
-        if "E-DAYONLYRULING" not in (getattr(args, "override", None) or []):
+        if "E-DAYONLYRULING" not in override_codes:
             return 1
         print("  [override] E-DAYONLYRULING recorded - the ruling(s) stay date-only.")
 
@@ -660,6 +831,7 @@ def cmd_commit(args):
         print("  [ok] %s lands with the doc" % _cold[0])
 
     _lander = running_orchestrator() or doc_owner_id(doc)
+    _built_blobs = {}       # {path: object id} from the first build, which every rebuild reuses
 
     def build_on(parent):
         """Build a commit = parent + exactly `wanted`, without touching the tree.
@@ -706,11 +878,14 @@ def cmd_commit(args):
             for w in wanted:
                 if w == rel:
                     blob = _doc_blob
+                elif w in _built_blobs:
+                    blob = _built_blobs[w]
                 else:
                     rc, blob, err = g(["hash-object", "-w", "--path", w, str(PROJECTS / w)])
                     why = git_step_error("hash-object %s" % w, rc, err)
                     if why or not blob:
                         return refuse(why or "git hash-object %s printed no object id" % w)
+                    _built_blobs[w] = blob
                 rc, _, err = g(["update-index", "--add", "--cacheinfo",
                                 "100644,%s,%s" % (blob, w)])
                 why = git_step_error("update-index %s" % w, rc, err)
@@ -747,8 +922,10 @@ def cmd_commit(args):
         return 1
 
     _GATES.mark("gate 2 (only the named files change)")
-    _, names, _ = git(["diff", "--name-only", pinned, commit])
-    touched = sorted(n for n in names.splitlines() if n.strip())
+    def _touched_by(parent, new):
+        _, names, _ = git(["diff", "--name-only", "-z", parent, new])
+        return sorted(n for n in names.split("\0") if n.strip())
+    touched = _touched_by(pinned, commit)
     extra = [n for n in touched if n not in wanted]
     if extra:
         print("  [REFUSE] gate 2 - the commit would touch %d file(s) you did not name:"
@@ -835,7 +1012,7 @@ def cmd_commit(args):
         if _advise:
             _nlead = sum(1 for f in _advise if f["kind"] == "NOLEAD")
             _nmulti = len(_advise) - _nlead
-            print("  [ok] gate 5 - no wall, no scattered bold")
+            print("  [ok] gate 5 - no passage is mostly bold, no scattered bold")
             print("       note: %d passage(s) where bold does not open the passage, %d"
                   % (_nlead, _nmulti))
             print("             where it opens it but more bold follows. The rule is one")
@@ -855,7 +1032,7 @@ def cmd_commit(args):
     _wmode = "warn"
     try:
         import hook_mode
-        _wmode = hook_mode.mode("wall_of_text", default="warn")
+        _wmode = hook_mode.mode("wall_of_text_commit", default="warn")
     except Exception:
         pass
     if _wmode != "off":
@@ -864,13 +1041,35 @@ def cmd_commit(args):
             _, _wd, _ = git(["diff", "--unified=0", "--diff-algorithm=histogram",
                              pinned, commit, "--", str(doc.name)])
             _wd = _drop_fenced_adds(_wd, _blob_text(_doc_blob))
-            _wf = wall_of_text.findings_in_diff(_wd, _blob_text(_doc_blob))
-        except Exception:
+            _wold = _blob_text("%s:%s" % (pinned, rel))
+            if _rc_c == 0 and not _wold:
+                raise OSError("could not read %s on the ref" % rel)
+            _wf = wall_of_text.landing_findings(_wd, _blob_text(_doc_blob), _wold)
+        except Exception as _e:        # a check that cannot run must not stop a landing
+            print("  [note] wall_of_text could not run: %s" % str(_e)[:120])
             _wf = []
+        _wbad = [f for f in _wf if not f.get("warn")]      # check 8 and 9 never refuse
+        if _wbad and _wmode == "block" and "WALLTEXT" not in override_codes:
+            print("  [REFUSE] wall_of_text - %d passage(s) this landing ADDS are hard to read:"
+                  % len(_wbad))
+            for f in _wbad[:10]:
+                print("           line %s, check %d: %s: %s"
+                      % (f["line"] or "?", f["check"], f["why"], f["text"][:70]))
+            if len(_wbad) > 10:
+                print("           ... and %d more" % (len(_wbad) - 10))
+            for r in wall_of_text.remedy(sorted(set(f["check"] for f in _wbad))):
+                print("           " + r)
+            print("           Old text is not read. If a passage must stay as it is:")
+            print("             --override WALLTEXT --because \"<why, %d+ chars>\""
+                  % MIN_ATTESTATION_CHARS)
+            log_refusal(doc, [Finding("E-WALLTEXT", 0, "check %d: %s: %s"
+                                      % (f["check"], f["why"], f["text"][:100]))
+                              for f in _wbad[:10]])
+            return 1
         if _wf:
             _wchecks = sorted(set(f["check"] for f in _wf))
             print("  [warn] wall_of_text - %d passage(s) this landing ADDS are hard to read "
-                  "(checks %s). Not a refusal yet." % (len(_wf), ", ".join(map(str, _wchecks))))
+                  "(checks %s). Not a refusal." % (len(_wf), ", ".join(map(str, _wchecks))))
             for f in _wf[:3]:
                 print("           check %d: %s: %s" % (f["check"], f["why"], f["text"][:70]))
             for r in wall_of_text.remedy(_wchecks):
@@ -1010,7 +1209,12 @@ def cmd_commit(args):
               file=sys.stderr)
         return 1
 
-    for attempt in range(1, 6):
+    import random as _random
+    sent = []
+    still = 0                       # pushes in a row that failed while main stood still
+    for attempt in range(1, MAX_PUSHES + 1):
+        if commit not in sent:
+            sent.append(commit)
         rc, out, err = git(["-c", "credential.helper=!gh auth git-credential",
                             "push", "origin", "%s:refs/heads/%s" % (commit, branch)])
         if rc == 0:
@@ -1021,17 +1225,59 @@ def cmd_commit(args):
             print("             `gh auth login` in an interactive shell, then re-run.")
             print("             Nothing was clobbered.")
             return EXIT_REJECTED
-        if attempt == 5:
-            print("  [REJECTED] main is moving faster than this can rebuild. Re-run.")
-            print("             Nothing was clobbered.")
-            return EXIT_REJECTED
-        print("  [race] main moved; re-parenting onto the fresh tip (attempt %d)" % attempt)
-        git(["fetch", "--quiet", "origin"])
+        time.sleep(_random.uniform(*PUSH_WAIT_S))
+        for _try in range(3):
+            _fetched = git(["fetch", "--quiet", "origin"])[0] == 0
+            if _fetched:
+                break
         _rc_new, _new, _ = git(["rev-parse", "--verify", "%s^{commit}" % ref])
         _new = (_new or "").strip()
         if _rc_new != 0 or not re.fullmatch(r"[0-9a-f]{40}", _new):
             print("  [REFUSE] could not resolve %s after it moved. Nothing was pushed." % ref)
+            _RUN_STAMPS.clear()          # a push may have arrived: keep the stamp on disk
             return 1
+        if _new == pinned:
+            still += 1
+            if still == MAX_STILL_PUSHES and not _fetched:
+                print("  [REJECTED] the push failed %d times in a row and %s could not be fetched,"
+                      " so this cannot say whether" % (still, ref))
+                print("             one of them landed: %s" % (blob[-300:] or "git gave no reason"))
+                print("             Look before you re-run: git fetch origin && git merge-base"
+                      " --is-ancestor %s %s" % (commit[:10], ref))
+                _RUN_STAMPS.clear()      # as above
+                return EXIT_REJECTED
+            if still == MAX_STILL_PUSHES:
+                print("  [REJECTED] the push failed %d times in a row and %s has not moved, so"
+                      " this is not a race: %s" % (still, ref, blob[-300:] or "git gave no reason"))
+                print("             Nothing was clobbered. Re-run.")
+                return EXIT_REJECTED
+            print("  [retry] the push failed and %s has not moved; pushing the same commit again"
+                  " (attempt %d)" % (ref, attempt))
+            continue
+        still = 0
+        # Is one of them this landing's own? `pinned` holds none of them (each retry looked before
+        # it moved on), so one that landed is in pinned..new, and being listed there is what makes
+        # it an ancestor of the ref. By commit id only: another session's commit with the same
+        # bytes, or another landing by this group, is not this one.
+        for _try in range(3):       # a timeout under load is rc 1 too
+            _rc_own, _between, _e_own = git(["rev-list", "%s..%s" % (pinned, _new)])
+            if _rc_own == 0:
+                break
+        if _rc_own != 0:
+            print("  [REFUSE] main moved, and git could not list what landed (%s), so this cannot"
+                  " say whether" % (_e_own or "no reason given")[:120])
+            print("           your push is among it. Look before you re-run: git merge-base"
+                  " --is-ancestor %s %s" % (commit[:10], ref))
+            _RUN_STAMPS.clear()          # as above
+            return 1
+        _own = [c for c in sent if c in _between.split()]
+        if _own:
+            commit = _own[0]
+            print("  [ok] the push of %s was reported as failed (%s), but it reached %s."
+                  % (commit[:10], blob[-120:] or "git gave no reason", ref))
+            break
+        print("  [race] main moved; checking that it left your file(s) alone (attempt %d)"
+              % attempt)
         _rc_chg, _chg, _e_chg = git(["diff", "--name-only", pinned, _new, "--"] + wanted)
         if _rc_chg != 0:
             print("  [REFUSE] while retrying, could not compare your file(s) between %s and %s:"
@@ -1062,12 +1308,16 @@ def cmd_commit(args):
                 print("           Your earlier push may have succeeded: re-check the ref"
                       " (git log %s -- <doc>) rather than retrying." % ref)
             return 1
+        if attempt == MAX_PUSHES:
+            print("  [REJECTED] main is moving faster than this can rebuild: %d pushes, each"
+                  " behind a new commit on %s. Re-run." % (attempt, ref))
+            print("             Nothing was clobbered.")
+            return EXIT_REJECTED
         pinned = _new
         commit = build_on(pinned)
         if not commit:
             return 1                     # build_on printed the failed git step
-        _, names, _ = git(["diff", "--name-only", pinned, commit])
-        if sorted(n for n in names.splitlines() if n.strip()) != wanted:
+        if _touched_by(pinned, commit) != touched:
             print("  [REFUSE] rebuilt commit no longer matches the named file set.")
             return 1
         _why_parent = _verify_parent(commit)

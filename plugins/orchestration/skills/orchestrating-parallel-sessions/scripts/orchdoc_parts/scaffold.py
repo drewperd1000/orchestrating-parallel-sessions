@@ -212,7 +212,10 @@ def cmd_scaffold(args):
     # `expect=` the text this function read at the top. scaffold renames headings, inserts
     # sections and refreshes subtitles across the WHOLE document, so a landing arriving in
     # between is erased rather than merged. None on a brand-new doc - there is nothing to race.
-    write_doc(doc, "\n".join(lines), expect=_scaffold_before)
+    # It rewrites the title and the one-line section subtitles, so those are meant to go.
+    write_doc(doc, "\n".join(lines), expect=_scaffold_before,
+              removes=[l for l in (_scaffold_before or "").split("\n")
+                       if re.match(r"# |_.*_\s*$", l)])
     print("scaffold: %s" % doc.name)
     if reordered:
         print("  sections REORDERED into numeric order (content verified identical)")

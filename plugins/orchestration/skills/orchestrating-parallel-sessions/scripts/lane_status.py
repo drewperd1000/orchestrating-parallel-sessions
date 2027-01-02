@@ -34,17 +34,15 @@ except Exception:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from workspace_paths import MAIN_CHECKOUT as _MAIN
+    from workspace_paths import MAIN_CHECKOUT as _MAIN, TOOLS_CHECKOUT as _TOOLS
     WORKSPACE = str(_MAIN).replace("\\", "/")
+    TOOLS = str(_TOOLS).replace("\\", "/")
 except Exception:  # a partial delivery: the checkout under the home folder
-    WORKSPACE = os.path.join(os.path.expanduser("~"), "<your-workspace>").replace("\\", "/")
+    WORKSPACE = TOOLS = os.path.join(os.path.expanduser("~"), "<your-workspace>").replace("\\", "/")
 DEFAULT_REPO = WORKSPACE if os.path.isdir(WORKSPACE) else os.getcwd()
 PS = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
 
-# The command orchestrators are told to run. Always the SHARED checkout's copy: a
-# worktree copy disappears when its worktree is removed, and a watcher command
-# pointing at it would then fail to start.
-WATCH_SCRIPT = WORKSPACE + "/.shared/scripts/lane_status.py"
+WATCH_SCRIPT = TOOLS + "/.shared/scripts/lane_status.py"
 # Where a lane's worktree and branch can be. A lane works in whichever repo its
 # task is in, so --wait looks in all of them rather than guessing one.
 WAIT_REPOS = [DEFAULT_REPO] + [r for r in os.environ.get("LANE_STATUS_REPOS", "").split(os.pathsep) if r]
@@ -75,8 +73,8 @@ def _on_windows():
     return os.name == "nt"
 
 
-def _proc_rows(needles, strict):
-    """Live processes whose command line holds every needle, read from /proc, as dicts.
+def _proc_rows(needles, strict, either=False):
+    """Live processes whose command line holds every needle (any, with `either`), from /proc.
     """
     root = os.environ.get("LANE_STATUS_PROC_ROOT") or "/proc"
     try:
@@ -106,7 +104,7 @@ def _proc_rows(needles, strict):
                 cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
         except OSError:
             continue
-        if not cmd or not all(n in cmd for n in needles):
+        if not cmd or not (any if either else all)(n in cmd for n in needles):
             continue
         started_ms = 0
         try:
@@ -129,7 +127,8 @@ def _cim_rows(where, strict):
     clause tests for with -like '*text*' (_proc_rows).
     """
     if not _on_windows() and not os.environ.get("LANE_STATUS_PS_EXE"):
-        return _proc_rows(re.findall(r"-like '\*(.*?)\*'", where), strict)
+        return _proc_rows(re.findall(r"-like '\*(.*?)\*'", where), strict,
+                          either=" -or " in where)
     script = ("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; "
               "Get-CimInstance Win32_Process | Where-Object { %s } | "
               "Select-Object ProcessId, CreationDate, CommandLine | ConvertTo-Json -Depth 3"
@@ -205,8 +204,73 @@ def cim_date(v):
     return f"{t:%Y-%m-%d %H:%M:%S}"
 
 
+_COMMIT_CMD = re.compile(r"orchdoc\.py\b.*?\scommit\b", re.S)
+_ENV_MARK = re.compile(r"ORCHDOC_LANE=(o\d+L\d+(?:\.\d+)*)\s*$")
+_ENV_MOST = 256 * 1024
+
+
+def _win_environ(pid):
+    """The "NAME=value" strings of process `pid` on 64-bit Windows, read from its memory
+    (Win32_Process has no environment): PEB -> ProcessParameters (+0x20) -> Environment (+0x80),
+    EnvironmentSize (+0x3F0). Empty when it cannot be read."""
+    import ctypes
+    from ctypes import wintypes
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return []
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                wintypes.ULONG, ctypes.c_void_p]
+    handle = k32.OpenProcess(0x0400 | 0x0010, False, int(pid))   # query information, read memory
+    if not handle:
+        return []
+
+    def read(address, size):
+        buf, got = ctypes.create_string_buffer(size), ctypes.c_size_t()
+        if not k32.ReadProcessMemory(handle, address, buf, size, ctypes.byref(got)):
+            raise OSError("cannot read process %s" % pid)
+        return buf.raw[:got.value]
+
+    def number(address):
+        return int.from_bytes(read(address, 8), "little")
+
+    try:
+        basic = (ctypes.c_void_p * 6)()                          # PROCESS_BASIC_INFORMATION
+        if ntdll.NtQueryInformationProcess(handle, 0, basic, ctypes.sizeof(basic), None) != 0:
+            return []
+        params = number(basic[1] + 0x20)
+        size = min(number(params + 0x3F0), _ENV_MOST) & ~1
+        return read(number(params + 0x80), size).decode("utf-16-le", "replace").split("\0")
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _env_lane(pid):
+    """The lane id in process `pid`'s ORCHDOC_LANE, or None, also when it cannot be read."""
+    try:
+        if _on_windows():
+            entries = _win_environ(pid)
+        else:
+            root = os.environ.get("LANE_STATUS_PROC_ROOT") or "/proc"
+            with open(os.path.join(root, str(int(pid)), "environ"), "rb") as f:
+                entries = f.read(_ENV_MOST).decode("utf-8", "replace").split("\0")
+        for entry in entries:
+            m = _ENV_MARK.match(entry)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def running_lanes(strict=False, full=False):
-    """{lane_id: {pid, started}} from the ORCHDOC_LANE marker on live processes.
+    """{lane_id: {pid, started}} from the ORCHDOC_LANE marker on live processes: in the
+    command line, or in the environment of a running `orchdoc.py commit`.
 
     --wait passes strict=True (a failed scan raises ScanError) and full=True
     (a sublane keeps its own dotted id, and a process that is itself a
@@ -215,17 +279,21 @@ def running_lanes(strict=False, full=False):
     and stays alive for as long as the watcher does, so without the skip the
     watcher would count its own shell as the lane and never exit.
     """
-    rows = _cim_rows("$_.CommandLine -like '*ORCHDOC_LANE=*'", strict)
+    rows = _cim_rows("$_.CommandLine -like '*ORCHDOC_LANE=*' -or "
+                     "$_.CommandLine -like '*orchdoc.py*'", strict)
 
     lanes = {}
     for r in rows:
         cmd = r.get("CommandLine") or ""
         m = LANE_MARK.search(cmd)
-        if not m:
+        found = m.group(1) if m else None
+        if not found and _COMMIT_CMD.search(cmd):
+            found = _env_lane(r.get("ProcessId"))
+        if not found:
             continue
         if full and watched_ids_in(cmd):
             continue
-        lane = m.group(1) if full else m.group(1).split(".")[0]
+        lane = found if full else found.split(".")[0]
         # env.exe and the bash wrapper both carry the marker; keep the oldest,
         # which is the one that was actually launched
         started = cim_date(r.get("CreationDate"))
@@ -354,6 +422,101 @@ def agent_finished(rec):
     return _record_text(rec).lstrip().startswith(AGENT_INTERRUPTED)
 
 
+BG_MAX_AGE = 2 * 60 * 60
+_BG_STARTED = re.compile(r"^Command running in background with ID: (\w+)")
+_BG_REPORTED = re.compile(r"<tool-use-id>([^<\s]+)</tool-use-id>")
+
+
+def _unreported_commands(records):
+    """The run_in_background commands in a transcript's records that no later task notice names
+    and no TaskStop ended.
+
+    A notice is read only where the harness writes one: a queued_command attachment, a
+    queue-operation, or a user message's own text. A tool result that quotes one is not a notice.
+    """
+    asked, started = set(), {}                  # tool use ids; tool use id -> background task id
+    for rec in records:
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+        notice = ""
+        if rec.get("type") == "assistant":
+            for b in blocks:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                if inp.get("run_in_background"):
+                    asked.add(b.get("id"))
+                if b.get("name") in ("TaskStop", "KillShell"):
+                    gone = inp.get("task_id") or inp.get("shell_id")
+                    started = {k: v for k, v in started.items() if v != gone}
+        elif rec.get("type") == "user":
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_result" \
+                        and b.get("tool_use_id") in asked:
+                    body = b.get("content")
+                    if isinstance(body, list):
+                        body = "".join(x.get("text") or "" for x in body if isinstance(x, dict))
+                    m = _BG_STARTED.match(str(body or ""))
+                    if m:
+                        started[b.get("tool_use_id")] = m.group(1)
+            content = msg.get("content")
+            notice = content if isinstance(content, str) else "\n".join(
+                b.get("text") or "" for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text")
+        elif rec.get("type") == "attachment":
+            att = rec.get("attachment") if isinstance(rec.get("attachment"), dict) else {}
+            if att.get("type") == "queued_command":
+                notice = str(att.get("prompt") or "")
+        elif rec.get("type") == "queue-operation":
+            notice = str(rec.get("content") or "")
+        for tid in _BG_REPORTED.findall(notice):
+            started.pop(tid, None)
+    return set(started)
+
+
+def _waiting_on_background(folder, now=None):
+    """{lane_id} of the Agent-tool subagents in `folder` whose turn ended while a background
+    command of their own had not reported. A file that exists and cannot be read raises
+    ScanError, as running_agent_lanes does: could not look."""
+    now = time.time() if now is None else now
+    sub = os.path.join(str(folder), "subagents")
+    try:
+        names = os.listdir(sub)
+    except FileNotFoundError:
+        return set()
+    except OSError as e:
+        raise ScanError("could not list %s: %s" % (sub, e))
+    lanes = set()
+    for name in names:
+        m = _AGENT_FILE.match(name)
+        if not m or m.group(2) != ".jsonl":
+            continue
+        transcript = os.path.join(sub, name)
+        try:
+            if now - os.path.getmtime(transcript) > BG_MAX_AGE:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise ScanError("could not stat %s: %s" % (transcript, e))
+        data = _read_or_none(transcript)
+        if data is None or b"run_in_background" not in data:
+            continue
+        last = _last_message(transcript) or {}
+        msg = last.get("message") if isinstance(last.get("message"), dict) else {}
+        # Only a turn the agent ended itself waits: an API error or an interrupt is the end.
+        if last.get("type") != "assistant" or last.get("isApiErrorMessage") \
+                or msg.get("stop_reason") not in AGENT_DONE_STOPS:
+            continue
+        records = [r for r in map(_json_or_none, data.splitlines()) if r]
+        if _unreported_commands(records):
+            meta = os.path.join(sub, "agent-%s.meta.json" % m.group(1))
+            lane = _agent_lane_id(meta, transcript)
+            if lane:
+                lanes.add(lane)
+    return lanes
+
+
 def running_agent_lanes(folder, now=None, max_age=AGENT_MAX_AGE):
     """{lane_id} of the subagents of the session in `folder` that are still running: those the
     Agent tool started, whose files are in <folder>/subagents/, and those inside the session's
@@ -373,7 +536,7 @@ def running_agent_lanes(folder, now=None, max_age=AGENT_MAX_AGE):
         return set()
     except OSError as e:
         raise ScanError("could not list %s: %s" % (sub, e))
-    lanes = _running_among(sub, names, now, max_age)
+    lanes = _running_among(sub, names, now, max_age) | _waiting_on_background(folder, now)
     root = os.path.join(sub, "workflows")
     runs = {}                          # run id -> its finished agents, or None when the run is over
     for here, _folders, files in os.walk(root, onerror=_unlisted):
@@ -451,10 +614,12 @@ def git(args, cwd):
     if not os.path.isdir(cwd):  # a repo that is not on this computer has nothing to report
         return ""
     return subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
-                          text=True, errors="replace", creationflags=NO_WINDOW).stdout
+                          text=True,
+                          encoding="utf-8", errors="replace", creationflags=NO_WINDOW).stdout
 
 
 CLOUD_REF_PREFIX = "refs/remotes/origin/claude/"
+CLOUD_START_REF = CLOUD_REF_PREFIX + "cloud-start/"
 CLOUD_MAIN_REF = "refs/remotes/origin/main"
 CLOUD_MAX_AGE = 24 * 3600              # a branch with no commit for a day is not a running lane
 CLOUD_BRIEF = "CLOUD-TASK.md"
@@ -464,6 +629,53 @@ CLOUD_FETCH_TIMEOUT = 60
 # The repository the cloud branches are read from: the checkout this file is in. Refs are shared
 # by every worktree of a repository, so a worktree copy of this file reads the same refs.
 CLOUD_REPO = os.path.dirname(os.path.abspath(__file__))
+
+
+def _cloud_repos():
+    """The other repositories a cloud lane can run in: each folder of the main workspace checkout
+    with a `.git` folder of its own (no worktree) that holds an origin/claude/ ref.
+    """
+    root = os.path.dirname(os.path.dirname(CLOUD_REPO))
+    try:
+        with open(os.path.join(root, ".git"), encoding="utf-8") as f:   # a worktree: go to main's
+            common = f.read().split("gitdir:", 1)[1].strip().replace(os.sep, "/")
+        root = common.split("/.git/worktrees/", 1)[0]
+    except (OSError, IndexError):
+        pass
+    found = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    for name in names:
+        gd = os.path.join(root, name, ".git")
+        if not os.path.isdir(gd):
+            continue
+        has = os.path.isdir(os.path.join(gd, "refs", "remotes", "origin", "claude"))
+        if not has:
+            try:
+                with open(os.path.join(gd, "packed-refs"), encoding="utf-8") as f:
+                    has = " " + CLOUD_REF_PREFIX in f.read()
+            except (OSError, UnicodeDecodeError):
+                has = False
+        if has:
+            found.append(os.path.join(root, name).replace(os.sep, "/"))
+    return found
+
+
+def _default_ref(repo):
+    """origin's default branch in `repo` as a full ref: the GPU repository's is master."""
+    try:
+        with open(os.path.join(repo, ".git", "refs", "remotes", "origin", "HEAD"),
+                  encoding="utf-8") as f:
+            return f.read().split("ref:", 1)[1].strip()
+    except (OSError, IndexError):
+        return CLOUD_MAIN_REF
+
+
+def _git_at(info):
+    """`git`, or `git -C <repository>` for a lane outside the workspace, for a printed command."""
+    return "git -C %s" % info["repo"] if info.get("repo") else "git"
 
 try:
     from no_window import flags as _flags
@@ -508,6 +720,16 @@ def _sub_report(path, lane):
     return stem.split(".")[0] != lane.split(".")[0]
 
 
+def _is_report(path):
+    name = path[len(CLOUD_REPORT_DIR):] if path.startswith(CLOUD_REPORT_DIR) else "/"
+    stem, ext = os.path.splitext(name)
+    return ("/" not in name and ext.lower() == ".md"
+            and (not _LANE_FILE.match(stem) or bool(_LANE_FILE.fullmatch(stem))))
+
+
+_BATCH_LANE = re.compile(r"(?m)^## Lane (o\d+L\d+(?:\.\d+)*) \(")
+
+
 def _parse_batch(raw):
     """Contents from `git cat-file --batch` output, in request order; None for a missing object."""
     out, i = [], 0
@@ -525,6 +747,70 @@ def _parse_batch(raw):
 
 
 def cloud_lanes(repo=None, now=None, max_age=CLOUD_MAX_AGE):
+    """_cloud_lanes_in() for `repo`, or for the workspace and every repository of _cloud_repos().
+
+    A lane outside the workspace carries its repository's path as `repo`. ScanError for the
+    workspace is raised. Another repository that cannot be read is left out: its lanes then read
+    as not running, and it must not blind the check for all the others.
+    """
+    others = [] if repo else _cloud_repos()
+
+    def read(other):
+        try:
+            return _cloud_lanes_in(other, now, max_age, _default_ref(other))
+        except ScanError:
+            return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(6) as pool:                # git waits; one after another took 3.7 s
+        rest = [pool.submit(read, other) for other in others]
+        lanes = _cloud_lanes_in(repo, now, max_age)
+        rest = [f.result() for f in rest]
+    for other, found in zip(others, rest):
+        for one, info in found.items():
+            if one not in lanes or info["committed"] > lanes[one]["committed"]:
+                lanes[one] = dict(info, repo=other)
+    return lanes
+
+
+ORIGIN_PREFIX = "refs/remotes/origin/"
+
+
+def _carries(ref, lane):
+    return bool(re.search(r"(?<![0-9A-Za-z])%s(?![0-9A-Za-z]|\.\d)" % re.escape(lane),
+                          ref[len(ORIGIN_PREFIX):]))
+
+
+def _lane_branch_reports(lanes, others, repo, main_ref):
+    """Finish each running lane whose report is on another origin branch named for it. A branch
+    older than the lane's own start holds an earlier run's report, and is left out."""
+    wanted = {}
+    for lane, info in lanes.items():
+        if info["report"]:
+            continue
+        for ref, when in others:
+            if _carries(ref, lane) and when >= info["committed"] \
+                    and ref != ORIGIN_PREFIX + info["branch"]:
+                wanted.setdefault(ref, []).append(lane)
+    if not wanted:
+        return
+    log = ["log", "--format=%x00%H%x09%S", "--name-only", "--no-renames", "--diff-filter=A"]
+    source = None
+    added = {}
+    for line in _cloud_git(log + sorted(wanted) + ["--not", main_ref], repo).splitlines():
+        if line.startswith("\x00"):
+            source = line[1:].split("\t", 1)[-1].strip()
+        elif line.strip() and source:
+            added.setdefault(source, []).append(line.strip())
+    for ref, when in sorted(others, key=lambda o: o[1]):     # the newest branch wins
+        for lane in wanted.get(ref, ()):
+            reports = sorted(p for p in added.get(ref, [])
+                             if _is_report(p) and not _sub_report(p, lane))
+            if reports:
+                lanes[lane].update(branch=ref[len(ORIGIN_PREFIX):], report=True,
+                                   reports=reports)
+
+
+def _cloud_lanes_in(repo, now, max_age, main_ref=CLOUD_MAIN_REF):
     """{lane_id: {branch, report, reports, committed}} for the cloud lanes of the last day.
 
       branch     the session branch, as "claude/<name>" (fetch it as origin's refs/heads/<branch>)
@@ -533,28 +819,33 @@ def cloud_lanes(repo=None, now=None, max_age=CLOUD_MAX_AGE):
       reports    the paths it added under cloud-reports/
       committed  the branch tip's committer time, epoch seconds
 
-    Reads local refs only and never fetches. Three git processes whatever the number of
+    Reads local refs only and never fetches. Three git processes (a fourth when a running lane
+    has another branch named for it) whatever the number of
     branches: for-each-ref, one `cat-file --batch` for every brief, one `log` for every added
-    file. When two branches name one lane (a relaunch), the newest branch wins. Raises
+    file. When two branches name one lane (a relaunch), the newest branch wins. A session's own
+    branch begins at its start branch's commit, so at equal times the start branch loses. Raises
     ScanError when git fails; it never returns {} for a failure.
     """
     now = time.time() if now is None else now
     refs = _cloud_git(["for-each-ref", "--format=%(objectname) %(committerdate:unix) %(refname)",
-                       CLOUD_REF_PREFIX, CLOUD_MAIN_REF], repo)
-    recent, have_main = [], False
+                       ORIGIN_PREFIX, main_ref], repo)
+    recent, others, have_main = [], [], False
     for line in refs.splitlines():
         parts = line.split(" ", 2)
         if len(parts) != 3:
             continue
         sha, when, ref = parts
-        if ref == CLOUD_MAIN_REF:
+        if ref == main_ref:
             have_main = True
             continue
         try:
             when = int(when)
         except ValueError:
             continue
-        if ref.startswith(CLOUD_REF_PREFIX) and now - when <= max_age:
+        if now - when > max_age:
+            continue
+        others.append((ref, when))
+        if ref.startswith(CLOUD_REF_PREFIX):
             recent.append((ref, sha, when))
     if not recent:
         return {}
@@ -565,16 +856,16 @@ def cloud_lanes(repo=None, now=None, max_age=CLOUD_MAX_AGE):
     for (ref, sha, when), brief in zip(recent, briefs):
         lane = lane_in_brief(brief) if brief is not None else None
         if lane:
-            named.append((ref, lane, when))
+            named.append((ref, lane, when, [x for x in _BATCH_LANE.findall(brief) if x != lane]))
     if not named:
         return {}
 
     # One log over every lane branch: the commits outside origin/main, each with the source ref
     # it was reached from (%S) and the files it added. --no-renames keeps a moved report an A.
     log = ["log", "--format=%x00%H%x09%S", "--name-only", "--no-renames", "--diff-filter=A"]
-    log += [ref for ref, _, _ in named]
+    log += [ref for ref, _, _, _ in named]
     if have_main:
-        log += ["--not", CLOUD_MAIN_REF]
+        log += ["--not", main_ref]
     touched, added = set(), {}
     source = None
     for line in _cloud_git(log, repo).splitlines():
@@ -585,24 +876,35 @@ def cloud_lanes(repo=None, now=None, max_age=CLOUD_MAX_AGE):
             added.setdefault(source, []).append(line.strip())
 
     lanes = {}
-    for ref, lane, when in named:
-        reports = sorted(p for p in added.get(ref, [])
-                         if p.startswith(CLOUD_REPORT_DIR) and not _sub_report(p, lane))
-        info = {"branch": ref[len("refs/remotes/origin/"):],
-                "report": bool(reports) or (have_main and ref not in touched),
-                "reports": reports, "committed": when}
-        prev = lanes.get(lane)
-        if prev is None or when > prev["committed"]:
-            lanes[lane] = info
+    for ref, lane, when, inner in sorted(named, key=lambda n: n[0].startswith(CLOUD_START_REF)):
+        filed = [p for p in added.get(ref, []) if _is_report(p)]
+        for one in [lane] + inner:
+            # for a lane of a batch: its own report, or the batch's summary, which is named for
+            # the session or for the batch id; never the report of another lane of the batch
+            siblings = {"%s%s.md" % (CLOUD_REPORT_DIR, x) for x in inner if x != one}
+            reports = sorted(p for p in filed if p not in siblings
+                             and not (_sub_report(p, one) and _sub_report(p, lane)))
+            info = {"branch": ref[len("refs/remotes/origin/"):],
+                    "report": bool(reports) or (have_main and ref not in touched),
+                    "reports": reports, "committed": when}
+            prev = lanes.get(one)
+            if prev is None or when > prev["committed"]:
+                lanes[one] = info
+    if have_main:
+        _lane_branch_reports(lanes, others, repo, main_ref)
     return lanes
 
 
-def fetch_cloud_branch(branch, repo=None, timeout=CLOUD_FETCH_TIMEOUT):
-    """`git fetch origin <branch>` into its remote-tracking ref. True when it worked."""
+def fetch_cloud_branch(branch, repo=None, timeout=CLOUD_FETCH_TIMEOUT, lane=None):
+    """`git fetch origin <branch>` into its remote-tracking ref. True when it worked.
+    """
+    specs = ["+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch)]
+    if lane:
+        specs.append("+refs/heads/claude/*:refs/remotes/origin/claude/*")
+    if lane and not branch.startswith(lane):
+        specs.append("+refs/heads/%s*:refs/remotes/origin/%s*" % (lane, lane))
     try:
-        _cloud_git(["fetch", "--quiet", "origin",
-                    "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch)],
-                   repo, timeout=timeout)
+        _cloud_git(["fetch", "--quiet", "origin"] + specs, repo, timeout=timeout)
         return True
     except ScanError:
         return False
@@ -636,12 +938,15 @@ def _cloud_at_start(absent):
     if any(l not in cloud for l in absent) and fetch_cloud_all():
         try:
             cloud = cloud_lanes()
+            if any(l not in cloud for l in absent) and [r for r in _cloud_repos()
+                                                        if fetch_cloud_all(r)]:
+                cloud = cloud_lanes()
         except Exception:
             pass
     mine = [l for l in absent if l in cloud]
     if mine:
         for l in mine:
-            fetch_cloud_branch(cloud[l]["branch"])
+            fetch_cloud_branch(cloud[l]["branch"], cloud[l].get("repo"), lane=l)
         try:
             cloud = cloud_lanes()
         except Exception:
@@ -700,6 +1005,30 @@ def finished_lanes(live):
     return out
 
 
+def lane_finished(lane):
+    """(True, how it is known) when `lane` is recorded finished, else (False, why not).
+    """
+    want = lane.lower()
+    log = next((r for r in finished_lanes(()) if r[1].lower() == want), None)
+    reported = log is not None and log[2] >= REPORT_FLOOR_BYTES
+    try:
+        cloud = next((i for k, i in cloud_lanes().items() if k.lower() == want), None)
+    except Exception as e:
+        return False, "the cloud branches could not be read (%s)" % e
+    if cloud and not cloud["report"]:
+        return False, "its cloud session has added no report as of the last fetch"
+    if not cloud and not reported:
+        return False, ("its log is too short to be a report" if log else
+                       "it has no report log and no cloud report here")
+    try:
+        live = running_lanes(strict=True, full=True)
+    except Exception as e:
+        return False, "the process list could not be read (%s)" % e
+    if any(k.lower().split(".")[0] == want for k in live):
+        return False, "it has a live process"
+    return True, "its cloud report" if cloud else "its report log, with no live process"
+
+
 def print_finished(live, now):
     rows = finished_lanes(live)
     if not rows:
@@ -720,7 +1049,8 @@ def cloud_report_lines(lane, info):
     """Lines saying where a cloud lane's report is and how to read it."""
     out = ["%s   cloud   branch %s" % (lane, info["branch"])]
     for p in info.get("reports") or []:
-        out.append("   report    %s   read it: git show origin/%s:%s" % (p, info["branch"], p))
+        out.append("   report    %s   read it: %s show origin/%s:%s"
+                   % (p, _git_at(info), info["branch"], p))
     if info.get("report") and not info.get("reports"):
         out.append("   report    none added; the branch has no commit outside origin/main "
                    "(merged)")
@@ -1064,7 +1394,8 @@ def cmd_wait(args):
             except ScanError as e:
                 return scan_failed(e)
         if cloud_ids:
-            ok = [fetch_cloud_branch(cloud[l]["branch"]) for l in cloud_ids]
+            ok = [fetch_cloud_branch(cloud[l]["branch"], cloud[l].get("repo"), lane=l)
+                  for l in cloud_ids]
             try:
                 now_cloud = cloud_lanes()
             except Exception:
@@ -1077,6 +1408,9 @@ def cmd_wait(args):
                     elif now_cloud[l]["report"]:
                         cloud[l] = now_cloud[l]
                         cloud_gone.append(l)
+                    elif now_cloud[l]["branch"] != cloud[l]["branch"]:
+                        cloud[l] = now_cloud[l]
+                        _say("   %s is now on %s" % (l, cloud[l]["branch"]))
             if not cloud_gone and fetch_fails >= CLOUD_FETCH_TRIES:
                 _say("LANE WATCHER ERROR  %s"
                      % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -1084,8 +1418,9 @@ def cmd_wait(args):
                      % (", ".join(cloud_ids), fetch_fails))
                 _say("Nothing is watching %s now. Check by hand:" % ", ".join(ids))
                 for l in cloud_ids:
-                    _say("   git fetch origin %s && git ls-tree --name-only origin/%s %s"
-                         % (cloud[l]["branch"], cloud[l]["branch"], CLOUD_REPORT_DIR))
+                    g = _git_at(cloud[l])
+                    _say("   %s fetch origin %s && %s ls-tree --name-only origin/%s %s"
+                         % (g, cloud[l]["branch"], g, cloud[l]["branch"], CLOUD_REPORT_DIR))
                 _say("then re-arm in the background:")
                 _say("   " + watch_command(ids))
                 return EXIT_SCAN_FAILED

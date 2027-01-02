@@ -125,6 +125,27 @@ def registered_paths(corner_path):
             for v in VALUE_RE.findall(t) if "/" in v and v.strip().endswith((".md", ".py"))}
 
 
+def _shown(p):
+    """`p` from the root of the repo being committed, or its whole path when it is in another one.
+    The workspace and the memory folder are two repos and one corpus, so the owner of a
+    restated fact is often outside ROOT."""
+    try:
+        p = p.relative_to(ROOT)
+    except ValueError:
+        pass
+    return str(p).replace("\\", "/")
+
+
+def _in_main_checkout(p):
+    """The path in the repo's main checkout of a file staged in a linked worktree, else `p`. The
+    corpus lists a cornerstone there, and an edit to it staged in a worktree is still its own."""
+    from workspace_paths import main_checkout
+    try:
+        return main_checkout(ROOT) / p.relative_to(ROOT)
+    except ValueError:
+        return p
+
+
 def offenders(paths):
     facts, _c, _m = owned_facts()
     hits = []
@@ -137,8 +158,9 @@ def offenders(paths):
         if derived:
             continue
         rel = str(p).replace("\\", "/").lower()
+        own = {rel, str(_in_main_checkout(p)).replace("\\", "/").lower()}
         for value, (corner, key) in facts.items():
-            if str(corner).replace("\\", "/").lower() == rel:
+            if str(corner).replace("\\", "/").lower() in own:
                 continue                                   # the owner may state its own fact
             if value not in t:
                 continue
@@ -222,10 +244,10 @@ def check():
     print("[owns] REFUSED: %d staged doc(s) restate a fact another doc OWNS." % len(hits))
     print()
     for p, value, corner, key in hits[:8]:
-        print("          %s" % str(p.relative_to(ROOT)).replace("\\", "/"))
+        print("          %s" % _shown(p))
         print("            restates: %s" % value[:78])
         print("            owned by: %s  (owns: %s)"
-              % (str(corner.relative_to(ROOT)).replace("\\", "/"), key))
+              % (_shown(corner), key))
         print()
     print("          A second copy of a fact is a second thing to keep current, and")
     print("          nothing keeps them in step. Whichever is read first wins, and the")

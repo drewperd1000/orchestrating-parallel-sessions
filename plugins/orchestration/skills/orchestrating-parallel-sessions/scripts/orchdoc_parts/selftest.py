@@ -128,6 +128,8 @@ def cmd_selftest(args):
         ("E-NOFETCH", None),
         # A git lookup that failed in one repo; driven both ways in _selftest_ref_lookup.
         ("E-REFLOOKUP", None),
+        ("E-LONGPASSAGE", None),
+        ("E-DEADREPOREF", None),
         # A new line naming an id that ANOTHER doc cites - needs a real repo holding both docs,
         # so it is built in the loop below rather than written as a single document.
         ("E-WAKESOTHERS", None),
@@ -137,6 +139,7 @@ def cmd_selftest(args):
         ("W-ASKNOTBOX", None),
         ("E-NOAPPROVE", None),
         ("E-STUBASK", None),
+        ("E-ASKELSEWHERE", None),
         ("E-NOTOWNERS", None),
         ("E-DECIDESELF", None),
         ("E-SYNCASK", None),
@@ -232,6 +235,20 @@ def cmd_selftest(args):
                   "citation with every repo answering is E-DEADREF" % ("OK" if good else "FAIL", want))
             continue
 
+        if body is None and want == "E-LONGPASSAGE":
+            good = _selftest_length()
+            ok &= good
+            print("  [%s] %-12s -> a new long item or entry fires; an old or ticked one, or folded "
+                  "detail, does not" % ("OK" if good else "FAIL", want))
+            continue
+
+        if body is None and want == "E-DEADREPOREF":
+            good = _selftest_repo_ref()
+            ok &= good
+            print("  [%s] %-12s -> `repo@sha` GitHub does not have fires; one it has, or a GitHub "
+                  "that cannot answer, does not" % ("OK" if good else "FAIL", want))
+            continue
+
         if body is None and want == "E-PRELABEL":
             good = _selftest_prelabel()
             ok &= good
@@ -274,6 +291,13 @@ def cmd_selftest(args):
             ok &= good
             print("  [%s] %-12s -> an open Q of the human's with add's template lines fires; the lines "
                   "filled in, or an orchestrator's Q, do not" % ("OK" if good else "FAIL", want))
+            continue
+
+        if body is None and want == "E-ASKELSEWHERE":
+            good = _selftest_askelsewhere()
+            ok &= good
+            print("  [%s] %-12s -> an open Q that sends the human to another group's chat fires; their own "
+                  "group's chat, or a record of an answer, does not" % ("OK" if good else "FAIL", want))
             continue
 
         if body is None and want == "E-NOTOWNERS":

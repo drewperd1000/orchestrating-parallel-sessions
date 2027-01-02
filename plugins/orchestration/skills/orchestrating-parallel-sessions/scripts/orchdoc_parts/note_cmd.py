@@ -63,6 +63,10 @@ def cmd_note(args):
 
     who = _orch_caller(args) or args.by or human_name().title()
     when = args.at or _stamp_human()
+    _bad_field = note_field_problem(who, when)
+    if _bad_field:
+        _note_fail(args, _bad_field)
+        return 2
 
     item_level = bool(args.delete and not args.note)
     _what = {"cmd": "note", "id": args.id or "", "note": args.note or "", "text": args.text,
@@ -251,7 +255,7 @@ def cmd_note(args):
             [l for l in _pre.split("\n") if l.strip() and l not in _new_set], _op, _post,
             pre=_raw)
         try:
-            write_doc(doc, _post)
+            write_for_reader(doc, _post)
         except BaseException:
             _drop_job(_job, doc)
             raise
@@ -317,15 +321,17 @@ def cmd_note(args):
             landed, land_detail = land_note(
                 doc, _subject, removed=_removed_lines, op=_op, mine_text=_post,
                 rebuild=bool(_queued), skip=_skip, avoid=_avoid,
-                chain=lambda: (_text_blob(_post), _text_blob(_raw)))
+                chain=lambda: (_text_blob(_post), _keep_base(_raw, doc)))
         except Exception as _ex:
             landed, land_detail = False, "the lander raised %s" % type(_ex).__name__
-        if (not landed and _op.get("op") in ("withdraw", "retire")
+        if _op.get("op") == "delete":
+            _op.update(pre=_raw, post=_post)
+        if (not landed and _op.get("op") in ("withdraw", "retire", "delete")
                 and not _op.get("restored") and _has_origin()):
             _undo_unlanded_delete(doc, _op, _unlanded_delete_words(land_detail))
         if _op.get("restored"):
             _sent_drop(_sent)
-            _eid = withdrawn[0] if isinstance(withdrawn, tuple) else args.id
+            _eid = withdrawn[0] if isinstance(withdrawn, tuple) else (args.id or nid)
             _next = _op.get("next")
             if args.json:
                 print(json.dumps({"ok": False, "restored": True, "landed": False,

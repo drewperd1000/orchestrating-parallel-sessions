@@ -1,6 +1,92 @@
 # orchdoc part "check": lines moved unchanged from orchdoc.py, run there by _include("check"); not importable alone.
 
 
+def dead_needles(cited, regions, product, texts):
+    """[(path, needle)] for each `path#needle` in `cited` whose needle matches no line of the file.
+
+    The match is the one staleness uses (`_names`). A workspace or memory file is read on disk
+    and, when the needle is not there, on CANONICAL_REF too, so a checkout that is behind does
+    not report a needle the landed file holds. A product file is read on its deploy branch. A
+    file that cannot be read is not reported: nothing is known about its lines. `texts` holds
+    what was already read, for one `check`.
+    """
+    out = []
+    for pth in cited:
+        needles = regions.get(str(pth))
+        if not needles:
+            continue
+        pc = product.get(pth)
+        if pc and (pc.get("skip") or pc.get("gone")):
+            continue
+
+        def read(where):
+            key = (pth, where)
+            if key not in texts:
+                txt = None
+                if where == "disk":
+                    f = resolve_cited_path(str(pth))
+                    if f is not None and f.is_file():
+                        txt = f.read_text(encoding="utf-8", errors="replace")
+                else:
+                    ref, rel, root = ((pc["ref"], pc["rel"], pc["root"]) if pc
+                                      else (CANONICAL_REF, pth, None))
+                    rc, blob, _ = git(["cat-file", "blob", "%s:%s" % (ref, rel)], cwd=root)
+                    txt = blob if rc == 0 else None
+                texts[key] = None if txt is None else txt.split("\n")
+            return texts[key]
+
+        for needle in dict.fromkeys(needles):
+            names = _names(needle, _orchdoc_slug_or_none(str(pth)))
+            found = readable = False
+            for where in (("ref",) if pc else ("disk", "ref")):
+                lines = read(where)
+                if lines is None:
+                    continue
+                readable = True
+                if any(names(ln) for ln in lines):
+                    found = True
+                    break
+            if readable and not found:
+                out.append((pth, needle))
+    return out
+
+
+MANY_ATTESTATIONS = 5
+
+
+def many_attested(body, cited, regions):
+    """[(path, count)] for each cited path more than MANY_ATTESTATIONS attestations name.
+
+    An attestation is an `**Attested-by:**` (or own-line `**Reviewed:**`) field with its wrapped
+    lines. It names a path when it holds the path or its bare file name as a whole word. A path
+    already narrowed with a `#needle` is left out.
+    """
+    blocks, cur = [], None
+    for ln in body.splitlines():
+        s = ln.strip()
+        if STAMP_LINE_RE.match(s):
+            cur = [s]
+            blocks.append(cur)
+        elif not s or (s.startswith("**") and ":**" in s[:24]):
+            cur = None
+        elif cur is not None:
+            cur.append(s)
+    if len(blocks) <= MANY_ATTESTATIONS:
+        return []
+    texts = [" ".join(b) for b in blocks]
+    out = []
+    for p in cited:
+        if regions.get(str(p)):
+            continue
+        rx = re.compile(r"(?<![A-Za-z0-9_\-./])(?:\./)?(?:%s|%s)(?![A-Za-z0-9_\-])(?!\.\w)"
+                        % (re.escape(str(p)), re.escape(str(p).rsplit("/", 1)[-1])))
+        n = sum(1 for t in texts if rx.search(t))
+        if n > MANY_ATTESTATIONS:
+            out.append((str(p), n))
+    return out
+
+
+@_one_blob_reader
 def check_doc(path, text_out=None):
     """Run every invariant against one doc. Returns a list of Finding."""
     try:
@@ -149,18 +235,23 @@ def check_doc(path, text_out=None):
         [p for e in entries if not e.get("archived") for p in cited_paths(e["body"])],
         path.name)
         if (PRODUCT_STALE_BLOCKS
-            or _wants("W-PRODUCTSTALE", "W-PRODUCTGONE", "W-PRODUCTNONEEDLE")) else {})
+            or _wants("W-PRODUCTSTALE", "W-PRODUCTGONE", "W-PRODUCTNONEEDLE",
+                      "W-DEADNEEDLE", "W-NOHISTORY")) else {})
 
-    if _wants("E-STALEPROSE"):
+    # A narrowed path is read too: W-NOHISTORY needs to know that no commit ever listed it.
+    if _wants("E-STALEPROSE", "W-NOHISTORY"):
         prefetch_newest_commits(
             p for e in entries if not e.get("archived")
-            for p in cited_paths(e["body"]) if not cited_regions(e["body"]).get(p))
+            and (CHECK_IDS is None or e["id"] in CHECK_IDS)
+            for p in cited_paths(e["body"]))
 
+    _needle_texts = {}
     for e in (entries if _wants("E-AMBIGUOUSDATE", "E-NODEPS", "E-RUBBERSTAMP", "E-STALEPROSE",
                                 "W-DEADCITE", "W-NOBLOCKER", "W-NOPROV", "W-STALLED",
-                                "W-PRODUCTSTALE", "W-PRODUCTGONE", "W-PRODUCTNONEEDLE")
+                                "W-PRODUCTSTALE", "W-PRODUCTGONE", "W-PRODUCTNONEEDLE",
+                                "W-DEADNEEDLE", "W-NOHISTORY", "W-MANYATTEST")
               else ()):
-        if e.get("archived"):
+        if e.get("archived") or (CHECK_IDS is not None and e["id"] not in CHECK_IDS):
             continue
         deps = depends_of(e["body"])
         cited = cited_paths(e["body"])
@@ -207,7 +298,10 @@ def check_doc(path, text_out=None):
             _subs = [s for s in OPEN_SUB_RE.findall(e["body"])
                      if not FOREIGN_SUB_RE.search(s)]
             _defer = [s for s in _subs if SCHEDULES_RE.search(s)]
-            if _defer and not PROVENANCE_RE.search(e["body"]):
+            _by_button = ((st_now or "").upper() == "DEFERRED" and re.search(
+                r"(?m)^\*\*Deferred:\*\* by .+ in the OrchDoc Reader on \d{4}-\d\d-\d\d ",
+                e["body"]))
+            if _defer and not _by_button and not PROVENANCE_RE.search(e["body"]):
                 findings.append(Finding(
                     "W-NOPROV", e["line"],
                     "%s is %s but schedules future work with no provenance: %s"
@@ -224,18 +318,52 @@ def check_doc(path, text_out=None):
                     "ever mark it stale" % e["id"],
                     "name what the ruling rests on, or it looks permanently current"))
             continue
+        if _wants("W-DEADNEEDLE"):
+            for pth, needle in dead_needles(cited, cited_regions(e["body"]), _product,
+                                            _needle_texts):
+                findings.append(Finding(
+                    "W-DEADNEEDLE", e["line"],
+                    "entry '%s' cites %s with a #needle that matches no line of it, so it can "
+                    "never go stale: %s" % (e["id"], pth, needle),
+                    "use text the file holds; quote it when it has spaces or punctuation"))
+
+        if _wants("W-NOHISTORY"):
+            _never = [str(p) for p in cited
+                      if (CANONICAL_REF, str(p)) in _NEVER_LISTED and p not in _product]
+            if _never:
+                findings.append(Finding(
+                    "W-NOHISTORY", e["line"],
+                    "entry '%s' cites %d path(s) no commit on %s ever touched, so they can "
+                    "never make it stale: %s"
+                    % (e["id"], len(_never), CANONICAL_REF, ", ".join(_never)),
+                    "write the path from the repository root, or drop the citation"))
+
+        if _wants("W-MANYATTEST"):
+            for pth, n in many_attested(e["body"], cited, cited_regions(e["body"])):
+                findings.append(Finding(
+                    "W-MANYATTEST", e["line"],
+                    "entry '%s' has %d attestations naming %s; narrow that citation to what "
+                    "it rests on" % (e["id"], n, pth),
+                    "cite `%s#<text it rests on>`" % pth))
+
         rdate, attestation = reviewed_of(e["body"])
 
         moved = []
         ambiguous = []
         bare_citations = set()
 
-        _born = None
+        _born, _unread = None, False
         if rdate is None:
-            _born = entry_created(path.name, e["id"]) or _now_iso()
+            try:
+                _born = entry_created(path.name, e["id"]) or _now_iso()
+            except LookupError:
+                _unread, _born = True, opened_of(e["body"])
+                UNREAD_CREATION.setdefault(path.name, ["git did not answer", set()])[1].add(e["id"])
+        _written = ("git could not read when it was written, never reviewed" if _unread
+                    else "written %s, never reviewed" % _born[:16] if _born else "never reviewed")
 
         # DERIVED edges: the section cited these, so it already declared them.
-        rstamp = _as_stamp(rdate) if rdate else _as_stamp(_born)
+        rstamp = _as_stamp(rdate or _born) if rdate or _born else None
         regions = cited_regions(e["body"])
         # A citation that narrowed itself to `path#needle` comes back only when some commit
         # since the review touched a needle - every such commit is read, not just the newest -
@@ -247,7 +375,7 @@ def check_doc(path, text_out=None):
             needles = regions.get(str(pth)) or []
             # A narrowed path was already filtered commit by commit, and a fail-closed answer
             # may carry no usable time - re-filtering here would drop exactly that answer.
-            if not needles and not (rstamp is None or when > rstamp):
+            if not needles and not (rstamp is None or _after(when, rstamp)):
                 continue
             note = " [%s]" % why if why else ""
             if "ORCHESTRATOR-DECISIONS-" in str(pth):
@@ -261,8 +389,7 @@ def check_doc(path, text_out=None):
             moved.append("%s changed %s%s (%s)"
                          % (pth, when[:16].replace("T", " "), note, subject[:44]))
 
-        _baseline = rdate or ("written %s, never reviewed" % _born[:16]
-                              if _born else "never reviewed")
+        _baseline = rdate or _written
         for pth in cited:
             pc = _product.get(pth)
             if not pc or pc.get("skip"):
@@ -321,7 +448,7 @@ def check_doc(path, text_out=None):
             # `rstamp` is the review stamp, or the entry's own creation instant when it has
             # never been reviewed. It was `rdate is None or ...`, which made every landing
             # count against an entry that had no stamp yet - including its own.
-            if eid != e["id"] or not (when > rstamp):
+            if eid != e["id"] or not (rstamp is None or _after(when, rstamp)):
                 continue
             if sha:
                 _created, _plate = _commit_role(sha, path.name, eid)
@@ -355,7 +482,9 @@ def check_doc(path, text_out=None):
             # Same correction as the two edges above: with no review stamp, measure from
             # when the entry was written rather than from nothing.
             rday = (rdate or _born or "")[:10]
-            if dmoved > rday:
+            # `_unread`: the baseline is a day the entry gives, not a review, so a tie is not a
+            # review whose hour is missing. Which came first is not known: read it again.
+            if dmoved > rday or (_unread and dmoved == rday):
                 moved.append("%s moved %s" % (d, dmoved))
             elif dmoved == rday and len(rdate or _born or "") <= 10:
                 ambiguous.append("%s also moved %s" % (d, dmoved))
@@ -375,8 +504,7 @@ def check_doc(path, text_out=None):
                 # the author unable to tell WHICH instant the mover was compared against, and
                 # that is the whole question when the entry is a day old.
                 "entry '%s' rests on facts that moved after it was last reviewed (%s)"
-                % (e["id"], rdate or ("written %s, never reviewed" % _born[:16]
-                                      if _born else "never reviewed")),
+                % (e["id"], rdate or _written),
                 "; ".join(moved) + " - walk it and re-attest, naming what changed"))
         elif rdate and attestation:
             # An attestation exists. Is it a rubber stamp?
@@ -428,6 +556,7 @@ def check_doc(path, text_out=None):
                     "add **Owner:** - the human's entries are the only class that costs them anything"))
 
     # --- THE HUMAN'S CLARITY CHECKS ---
+    _gov_of = _governing_outside_fences(lines)      # once: _governing_section rescans per entry
     for e in entries:
         if e.get("archived"):
             continue
@@ -435,7 +564,7 @@ def check_doc(path, text_out=None):
         if not st:
             continue
 
-        governing = _governing_section(lines, e["line"])
+        governing = _gov_of[e["line"] - 1]
         in_live = is_active_section(e["section"])
         if not in_live and governing and governing.split(".")[0] in ("2", "3"):
             in_live = True
@@ -501,7 +630,8 @@ def check_doc(path, text_out=None):
                     "dropped and this entry is not narrowed at all"
                     % (cited_file[:40], needle, tail[:12]),
                     "use a space-free needle. Prefer a CONTENT word over an id: `#tripled` beats "
-                    "`#X6 -` - it excludes the X60-X69 siblings AND catches edits to the text"))
+                    "`#X6 -` - it excludes the X60-X69 siblings AND catches edits to the text. Text with spaces or "
+                    "punctuation can be quoted: `path.md#\"two words\"`"))
 
     # --- WALLS OF TEXT (advisory) ---
     para, pstart = [], 0
@@ -766,7 +896,6 @@ def check_doc(path, text_out=None):
                 "COLLECTION task, not an authoring one"))
 
     _SHAPE_OK = re.compile(r"^[A-Z]{1,3}\d+$")
-    _order = {}
     for e in entries:
         eid = e["id"]
         if not _SHAPE_OK.match(eid):
@@ -780,22 +909,7 @@ def check_doc(path, text_out=None):
                 "cross-doc change one doc cannot safely finish. Propose the new id to the "
                 "docs that cite it, then edit both sides together."))
             continue
-        m = re.match(r"^([A-Z]{1,3})(\d+)$", eid)
-        _order.setdefault(((e.get("section") or "?"), m.group(1)), []).append(
-            (e["line"], int(m.group(2)), eid))
-
-    for (sec, pre), items in sorted(_order.items()):
-        items.sort()
-        for (ln_a, n_a, id_a), (_ln_b, n_b, id_b) in zip(items, items[1:]):
-            if n_b < n_a:
-                findings.append(Finding(
-                    "E-IDORDER", _ln_b if False else items[items.index(
-                        (_ln_b, n_b, id_b))][0],
-                    "%s appears after %s in '%s', so the numbers do not run in order and the "
-                    "section has to be scanned rather than read to the right place"
-                    % (id_b, id_a, str(sec)[:34]),
-                    "orchdoc.py reorder --doc <doc> sorts each section; it moves entries "
-                    "whole and verifies the bytes are unchanged"))
+    findings.extend(id_order_findings(entries, path))
 
     # --- E-CONFLICT: unresolved merge-conflict markers ---
     #
@@ -1005,7 +1119,7 @@ def check_doc(path, text_out=None):
                     s["title"][:100]))
 
     # --- Per-line scans, skipping fenced code ---
-    sha_candidates = []
+    sha_candidates, repo_cites = [], []
     in_fence = False
     for i, raw in enumerate(lines_live, start=1):
         if raw.lstrip().startswith("```"):
@@ -1026,8 +1140,11 @@ def check_doc(path, text_out=None):
         # context, never by shape alone.
         if NOT_A_COMMIT_RE.search(raw):
             continue
+        repo_cites.extend((i,) + c for c in repo_shas(raw))
         for sm in SHA_CITE_RE.finditer(raw):
             tok = sm.group(1)
+            if is_deployment_id(raw, sm.start(), tok):
+                break
             if len(tok) >= 7 and SHA_HAS_LETTER.search(tok):
                 sha_candidates.append((i, tok))
                 break  # one candidate per line is enough
@@ -1095,7 +1212,10 @@ def check_doc(path, text_out=None):
                 findings.append(Finding(
                     "E-DEADREF", lineno,
                     "cited commit does not resolve - the pointer is already dead",
-                    tok))
+                    "%s - if it is only on GitHub (a merged PR's head), write `repo@sha`" % tok))
+
+    if repo_cites and _wants("E-DEADREPOREF", "W-REPOREF"):
+        findings.extend(repo_ref_findings(repo_cites))
 
     for e in entries:
         st_any = status_of(e["body"])
@@ -1209,6 +1329,23 @@ def check_doc(path, text_out=None):
             sys.stderr.write("[orchdoc] E-STUBASK could not run on %s: %s\n"
                              % (path.name, str(_e)[:160]))
 
+    if _wants("E-ASKELSEWHERE"):
+        try:
+            _own = re.search(r"-(o\d+)\.md$", path.name)
+            if _own:
+                findings.extend(askelsewhere_findings(entries, lines_live, _own.group(1),
+                                                      fz=fenced_lines(lines)))
+        except Exception as _e:
+            sys.stderr.write("[orchdoc] E-ASKELSEWHERE could not run on %s: %s\n"
+                             % (path.name, str(_e)[:160]))
+
+    if _wants("E-LONGPASSAGE", "E-LONGENTRY"):
+        try:
+            findings.extend(plate_length_findings(lines_live, doc=path, fz=fenced_lines(lines)))
+        except Exception as _e:
+            sys.stderr.write("[orchdoc] E-LONGPASSAGE could not run on %s: %s\n"
+                             % (path.name, str(_e)[:160]))
+
     if _wants("E-NOTOWNERS", "W-NOTOWNERS", "W-DECIDESELF"):
         try:
             findings.extend(owner_ask_findings(path))
@@ -1216,6 +1353,20 @@ def check_doc(path, text_out=None):
             sys.stderr.write("[orchdoc] E-NOTOWNERS could not run on %s: %s\n"
                              % (path.name, str(_e)[:160]))
 
+
+    if _wants("W-UNLISTED"):
+        try:
+            findings.extend(unlisted_resource_findings(lines, path))
+        except Exception as _e:
+            sys.stderr.write("orchdoc check: W-UNLISTED not computed for %s: %s\n"
+                             % (path.name, str(_e)[:160]))
+
+    if _wants(*LANDING_WARN):
+        try:
+            findings.extend(landing_warnings_for(path))
+        except Exception as _e:
+            sys.stderr.write("[orchdoc] %s could not run on %s: %s\n"
+                             % (", ".join(sorted(LANDING_WARN)), path.name, str(_e)[:160]))
 
     if _wants("W-PICUNTRACKED"):
         try:

@@ -209,6 +209,12 @@ def _entry_end(e):
     and that left a blank line behind at every cut, one more on every run."""
     if e.get("cold"):
         return e["line"] - 1 + e.get("cold_rows", 1)
+    infence = False
+    for i, ln in enumerate(e["body"].split("\n")):
+        if is_fence_line(ln.lstrip()):
+            infence = not infence
+        elif i and not infence and _GENERATED_BEGIN_RE.search(ln):
+            return e["line"] - 1 + i
     return e["line"] - 1 + e["body"].count("\n") + 1
 
 
@@ -601,7 +607,8 @@ def cmd_archive(args):
                             cold_write(doc, cold_new, _craw)
 
         if not args.dry_run:
-            write_doc(doc, "\n".join(lines) + "\n", expect=_before)
+            write_doc(doc, "\n".join(lines) + "\n", expect=_before,
+                      removes=["## " + dest_name])     # that heading goes once it is empty
         elif getattr(args, "text_out", None) is not None:
             args.text_out.append("\n".join(lines) + "\n")
 

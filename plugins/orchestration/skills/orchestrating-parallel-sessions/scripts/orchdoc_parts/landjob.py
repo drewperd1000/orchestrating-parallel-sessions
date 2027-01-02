@@ -1,28 +1,193 @@
 # orchdoc part "landjob": lines moved unchanged from orchdoc.py, run there by _include("landjob"); not importable alone.
 
 
+LAND_GROUP_MAX = 20
+LAND_GROUP_SEP = "|"
+
+
 def cmd_land_job(args):
+    """`reader_landing.py` runs this.
+
+    A group is consecutive queued changes of one doc, oldest first. It is ONE fetch and ONE push,
+    with one commit per change (its own subject and trailers), each built on the one before and
+    checked exactly as a single change is. One JSON line is printed per change dealt with. A
+    change after the first that cannot be built ends the group: the ones before it land, and
+    nothing is printed or done for it or the ones after, which stay queued."""
+    parts = str(args.job).split(LAND_GROUP_SEP)
+    if len(parts) == 1:
+        res = _land_one(parts[0])
+        print(json.dumps(res))
+        return 0 if res.get("ok") or "job" in res else 2
+    head = Path(parts[0])
+    _land_group([str(head)] + [str(head.parent / n) for n in parts[1:]])
+    return 0
+
+
+def _land_group(paths):
+    """Build each change on the one before it, push once, then delete the job files."""
+    def say(res):
+        print(json.dumps(res), flush=True)
+
+    branch = CANONICAL_REF.split("/", 1)[-1]
+    for attempt in range(1, 4):
+        group = {"parent": None, "done": set(), "renumbered": False}
+        built = []
+        for p in paths[:LAND_GROUP_MAX]:
+            try:
+                got = _land_one(p, group)
+            except (Exception, SystemExit):
+                if not built:
+                    raise
+                break
+            if got is None or "staged" not in got:
+                if not built:          # the first one: exactly as it is alone
+                    say(got)
+                    return
+                break
+            built.append(got)
+            group["parent"] = got["staged"]["commit"]
+            group["done"].add(got["path"].name)
+        head = built[0]
+
+        def failed(detail, fail="transient"):
+            say(_land_result(head["path"].name, land_detail=detail, fail=fail,
+                             stuck=list(head["op"].get("stuck") or [])))
+
+        new = [b for b in built if b["staged"]["new"]]
+        if not new:
+            break
+        # A change whose queue entry changed since it was built ends the group there. Each one
+        # left records its commit, so a push whose answer is lost is recognised next time.
+        try:
+            with _lock(head["doc"]):
+                keep = []
+                for b in built:
+                    if _job_bytes(b["path"]) != b["state"]["raw"]:
+                        break
+                    if b["staged"]["new"]:
+                        job = json.loads(b["state"]["raw"].decode("utf-8"))
+                        job["built_commit"] = b["staged"]["commit"]
+                        b["state"]["raw"] = _job_write(b["path"], job)
+                    keep.append(b)
+        except SystemExit as ex:
+            return failed("the doc stayed locked (%s)" % (str(ex)[:160] or "no reason given"))
+        except (OSError, ValueError) as ex:
+            return failed("the queue entry could not be marked (%s)" % type(ex).__name__)
+        if not keep:
+            return failed("this change's entry in the landing queue changed while it was "
+                          "landing", "changed")
+        built = keep
+        tip = built[-1]["staged"]["commit"]
+        try:
+            p = subprocess.run(["git", "-C", str(PROJECTS), "push", "origin",
+                                "%s:%s" % (tip, branch)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=LAND_NET_TIMEOUT,
+                               creationflags=flags())
+        except subprocess.TimeoutExpired as ex:
+            return failed(_timeout_detail(ex))
+        if p.returncode == 0:
+            break
+        err = p.stderr or ""
+        moved = "rejected" in err or "fetch first" in err or "non-fast-forward" in err
+        if moved and group["renumbered"]:
+            # The queue and the copy are renumbered already: the next run reads them.
+            return failed("%s moved while this change was landing; it is tried again (%s)"
+                          % (CANONICAL_REF, push_refusal_reason(err)), "changed")
+        if moved and attempt < 3:
+            continue
+        if "unable to access" in err and "returned error" not in err:
+            return failed("push refused (%s)" % push_refusal_reason(err))
+        # A refusal that is not the network's: land the first one alone, which does all that
+        # a refused single change does (a deleted instruction is put back).
+        say(_land_one(paths[0]))
+        return
+
+    # Every change is on the ref. Delete the earlier job files first, so the last one is the
+    # only one left queued when its copy on this computer is refreshed.
+    for k, b in enumerate(built):
+        detail = b["staged"]["detail"]
+        if k == len(built) - 1:
+            try:
+                _ok, detail = b["staged"]["finish"]()
+            except (Exception, SystemExit) as ex:      # it is on the ref: still landed
+                detail += " - this computer's copy was NOT refreshed (%s)" % type(ex).__name__
+        say(_land_landed(b["path"], b["job"], b["op"], detail))
+
+
+def _timeout_detail(ex):
+    """`land_detail` for a git call that hit its limit. The start is what
+    `reader_landing._fetch_timed_out` reads; the verb is what its plain reason reads."""
+    cmd = ex.cmd if isinstance(ex.cmd, (list, tuple)) else []
+    verb = next((v for v in ("fetch", "push") if v in cmd), "")
+    return "the lander raised TimeoutExpired (%s%s)" % (
+        "git %s timed out after %s seconds: " % (verb, ex.timeout) if verb else "",
+        str(ex)[:160])
+
+
+_PUSH_NET_RE = re.compile(
+    r"unable to access|failed to connect|could not resolve host|couldn't connect|connection "
+    r"(was reset|reset|timed out|refused)|early eof|rpc failed|remote end hung up|unexpected "
+    r"disconnect|network is unreachable", re.I)
+
+
+def _push_refused(detail):
+    """True when this `land_note` detail says that the remote or a hook refused the push, and
+    False when the push did not get through: nobody refused anything, so the change is tried
+    again. GitHub answering 401, 403 or 404 is a refusal; a 5xx is its own fault, and is not."""
+    detail = str(detail)
+    if not detail.startswith("push refused"):
+        return False
+    code = re.search(r"returned error: (\d)\d\d", detail)
+    if code:
+        return code.group(1) != "5"
+    return not _PUSH_NET_RE.search(detail)
+
+
+def _land_result(name, **kw):
+    res = {"ok": True, "job": name, "landed": False, "land_detail": "", "fail": None,
+           "stuck": [], "nid_final": None, "eid_final": None, "gone": False}
+    res.update(kw)
+    return res
+
+
+def _land_landed(path, job, op, detail, fail=None):
+    """The change is on the canonical ref: record it, delete its job file, and answer."""
+    if str(detail).startswith("already on "):
+        try:
+            _job_write(reader_sent_dir() / path.name,
+                       {"v": 1, "job": path.name, "doc": job.get("doc"), "op": job.get("op"),
+                        "message": job.get("message"), "at": _now_iso(),
+                        "reason": "already applied: %s" % detail})
+        except OSError:
+            pass
+    try:
+        _job_unlink(path)
+    except OSError as ex:
+        detail += ("; its queue entry could not be deleted (%s), and the next run finds it "
+                   "already landed" % type(ex).__name__)
+    return _land_result(path.name, landed=True, land_detail=detail, fail=fail,
+                        stuck=list(op.get("stuck") or []), nid_final=op.get("nid_final"),
+                        eid_final=op.get("eid_final"))
+
+
+def _land_one(job_path, group=None):
     """`reader_landing.py` runs this.
 """
     def out(**kw):
-        res = {"ok": True, "job": Path(args.job).name, "landed": False, "land_detail": "",
-               "fail": None, "stuck": [], "nid_final": None, "eid_final": None, "gone": False}
-        res.update(kw)
-        print(json.dumps(res))
-        return 0
+        return _land_result(Path(job_path).name, **kw)
 
+    done = group["done"] if group else set()
     qdir = reader_landing_dir()
     kept = False
     try:
-        path = Path(args.job).resolve()
+        path = Path(job_path).resolve()
         kept = path.parent == reader_failed_dir().resolve()
         inside = kept or path.parent == qdir.resolve()
     except OSError:
         inside = False
     if not inside or not JOB_NAME_RE.match(path.name):
-        print(json.dumps({"ok": False, "error": "%s is not a job in this workspace's landing "
-                                                "queue (%s)" % (args.job, qdir)}))
-        return 2
+        return {"ok": False, "error": "%s is not a job in this workspace's landing queue (%s)"
+                                      % (job_path, qdir)}
     raw = _job_bytes(path)
     if raw is None:
         return out(gone=True, land_detail="it is no longer queued")
@@ -67,7 +232,8 @@ def cmd_land_job(args):
                                    "was landing")
             if not fixes and not efixes:
                 return None
-            queued = [(p, j) for p, j, _r in _jobs_for(doc) if p.name != path.name]
+            queued = [(p, j) for p, j, _r in _jobs_for(doc)
+                      if p.name != path.name and p.name not in done]
             if any(int(j.get("seq") or 0) < seq for _p, j in queued):
                 return ("content", "an earlier change to %s is still waiting to land, and this "
                                    "one would land %s, so it waits for that one"
@@ -155,7 +321,7 @@ def cmd_land_job(args):
                 if here:
                     disk = _apply_note_fixes(disk, [(old, new, _note_text(cur))])
             if disk != disk0:
-                write_doc(doc, disk, expect=disk0)
+                write_for_reader(doc, disk, expect=disk0)
                 # The copy is still the Reader's own last write, renamed: the run goes on.
                 tip = _tip_read(doc)
                 if tip and tip.get("tip") == _text_blob(disk0):
@@ -167,6 +333,8 @@ def cmd_land_job(args):
             mine["snapshot"] = snap
             state["raw"] = _job_write(path, mine)
             state["snapshot"] = snap
+            if group is not None:
+                group["renumbered"] = True
         return None
 
     def chain():
@@ -179,7 +347,8 @@ def cmd_land_job(args):
             return None
         return rec.get("tip"), rec.get("base")
 
-    others = [(p, j) for p, j, _r in _jobs_for(doc) if p.name != path.name]
+    others = [(p, j) for p, j, _r in _jobs_for(doc)
+              if p.name != path.name and p.name not in done]
     avoid = set()
     try:
         _disk = doc.read_text(encoding="utf-8")
@@ -203,17 +372,28 @@ def cmd_land_job(args):
                                    skip=skip, refresh_if=lambda: state["snapshot"],
                                    rebuild=rebuild, chain=chain,
                                    caller=job.get("caller") or READER_CALLER_UNKNOWN,
-                                   stale_check=False)
+                                   stale_check=False,
+                                   onto=group["parent"] if group else None,
+                                   push=group is None, was_built=job.get("built_commit"))
         fail = None if landed else (op.get("fail") or "transient")
     except SystemExit as ex:                          # `_lock` gives up with SystemExit
         landed, fail = False, "transient"
         detail = "the doc stayed locked (%s)" % (str(ex)[:160] or "no reason given")
+    except subprocess.TimeoutExpired as ex:
+        landed, fail = False, "transient"
+        detail = _timeout_detail(ex)
     except Exception as ex:
         landed, fail = False, "transient"
         detail = "the lander raised %s (%s)" % (type(ex).__name__, str(ex)[:160])
+    if group is not None:
+        if landed:
+            return {"staged": op.pop("staged"), "path": path, "job": job, "op": op,
+                    "state": state, "doc": doc}
+        if group["parent"]:
+            return None               # not the first: left queued, to be tried as a first one
     if (not landed and not op.get("restored") and op.get("op") in ("withdraw", "retire")
             and "is still waiting to land" not in str(detail)
-            and (fail == "content" or str(detail).startswith("push refused"))):
+            and (fail == "content" or _push_refused(detail))):
         try:
             _undo_unlanded_delete(doc, op, _unlanded_delete_words(detail))
         except Exception:
@@ -245,21 +425,9 @@ def cmd_land_job(args):
                    error="Not on %s: %s; it can no longer land there (%s). It is kept in %s/%s"
                          % (CANONICAL_REF.split("/", 1)[-1], term.get("change") or "a change",
                             term.get("why") or detail, READER_FAILED_REL, path.name))
-    if landed and str(detail).startswith("already on "):
-        try:
-            _job_write(reader_sent_dir() / path.name,
-                       {"v": 1, "job": path.name, "doc": job.get("doc"), "op": job.get("op"),
-                        "message": job.get("message"), "at": _now_iso(),
-                        "reason": "already applied: %s" % detail})
-        except OSError:
-            pass
     if landed:
-        try:
-            _job_unlink(path)
-        except OSError as ex:
-            detail += ("; its queue entry could not be deleted (%s), and the next run finds it "
-                       "already landed" % type(ex).__name__)
-    return out(landed=bool(landed), land_detail=detail, fail=fail,
+        return _land_landed(path, job, op, detail, fail)
+    return out(landed=False, land_detail=detail, fail=fail,
                stuck=list(op.get("stuck") or []), nid_final=op.get("nid_final"),
                eid_final=op.get("eid_final"))
 
@@ -298,7 +466,7 @@ def _cmd_note_ack(args, doc):
                                            n.get("kind") or "NOTE", (who, when), stored=True,
                                            enc=n.get("enc"))
         _new = "\n".join(lines) + "\n"
-        write_doc(doc, _new)
+        write_for_reader(doc, _new)
 
         after = [x for x in parse_notes(doc.read_text(encoding="utf-8"))
                  if x["nid"] == args.note]

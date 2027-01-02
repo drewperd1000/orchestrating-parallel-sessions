@@ -232,6 +232,9 @@ def prelabel_text_findings(old_lines, new_lines):
     """[(line_no, entry_id, label)] for each bare pre-label `new_lines` ADDS over `old_lines`."""
     import collections
     import orchdoc_ids
+    added = collections.Counter(new_lines) - collections.Counter(old_lines)
+    if not any(orchdoc_ids.PRE_LABEL_ANYWHERE.search(ln) for ln in added):
+        return []
     new_text = "\n".join(new_lines)
     hits = orchdoc_ids.bare_pre_labels(new_text)
     if not hits:
@@ -297,7 +300,7 @@ def prelabel_findings(path, ref=None):
     """E-PRELABEL findings for the working copy of `path` against `ref` (the parent the landing
     verifies against). Says nothing when git cannot answer or the doc is not on the ref yet."""
     ref = ref or CANONICAL_REF
-    p = pathlib.Path(str(path)).resolve()
+    p = _doc_path(path).resolve()
     rc, top, _ = git(["rev-parse", "--show-toplevel"], cwd=p.parent)
     if rc != 0 or not top.strip():
         return []
@@ -379,14 +382,16 @@ def _selftest_prelabel():
     same = (head + "old line Y-3 here\n").split("\n")
     code = (head + "old line Y-3 here\nnew `Y-1` line\n").split("\n")
     import orchdoc_ids
-    saved = orchdoc_ids.PRE_LABEL        # a copy with no label series configured still tests the check
+    # A copy with no label series configured still tests the check, so both patterns are set here.
+    saved = orchdoc_ids.PRE_LABEL, orchdoc_ids.PRE_LABEL_ANYWHERE
     orchdoc_ids.PRE_LABEL = re.compile(r"(?<![\w/\\.#@-])(?:Y|X)-[0-9]+(?![\w/\\@-])")
+    orchdoc_ids.PRE_LABEL_ANYWHERE = re.compile(r"(?:Y|X)-[0-9]")
     try:
         return (len(prelabel_text_findings(base, fire)) == 1
                 and not prelabel_text_findings(base, same)
                 and not prelabel_text_findings(base, code))
     finally:
-        orchdoc_ids.PRE_LABEL = saved
+        orchdoc_ids.PRE_LABEL, orchdoc_ids.PRE_LABEL_ANYWHERE = saved
 
 
 
@@ -498,7 +503,7 @@ def buried_ask_findings(path, ref=None):
     """E-BURIEDASK findings for the working copy of `path` against `ref`. Says nothing when git
     cannot answer or the doc is not on the ref yet."""
     ref = ref or CANONICAL_REF
-    p = pathlib.Path(str(path)).resolve()
+    p = _doc_path(path).resolve()
     rc, top, _ = git(["rev-parse", "--show-toplevel"], cwd=p.parent)
     if rc != 0 or not top.strip():
         return []
@@ -522,7 +527,7 @@ def buried_ask_findings(path, ref=None):
 
 def buried_ask_sweep(path):
     """Every buried ask in `path` as it stands, with no parent: [(entry_id, text)]. Read-only."""
-    lines = pathlib.Path(str(path)).read_text(encoding="utf-8").split("\n")
+    lines = _doc_path(path).read_text(encoding="utf-8").split("\n")
     entries, _s = parse_entries(lines)
     return [(who, t) for _l, who, t in _buried_subitems(lines, entries) if buried_ask_in(t)]
 
@@ -569,7 +574,7 @@ def wake_findings(path, ref=None):
     and says nothing when git cannot answer: a doc that is not on the ref yet has no citers.
     """
     ref = ref or CANONICAL_REF
-    p = pathlib.Path(str(path)).resolve()
+    p = _doc_path(path).resolve()
     rc, top, _ = git(["rev-parse", "--show-toplevel"], cwd=p.parent)
     if rc != 0 or not top.strip():
         return []
@@ -584,7 +589,8 @@ def wake_findings(path, ref=None):
     rc, old, _ = git(["show", "%s:%s" % (ref, rel)], cwd=top)
     if rc != 0:
         return []
-    rc, diff, _ = git(["diff"] + _DIFF_OPTS + [ref, "--", rel], cwd=top)
+    rc, diff, _ = git(["-c", "diff.autoRefreshIndex=false", "diff"] + _DIFF_OPTS + [ref, "--", rel],
+                      cwd=top)
     hunks = _parse_hunks(diff) if rc == 0 else None
     if not hunks:
         return []
@@ -666,6 +672,22 @@ def fetch_ok(cwd=PROJECTS, remote="origin"):
     return rc == 0, (err or "").strip().splitlines()[-1] if err else ""
 
 
+_TOUCH_LOGS = threading.local()     # .held: {git arguments: the log text}, while one is held
+
+
+@contextlib.contextmanager
+def _one_touches_read():
+    """One `check` asked for the whole log twice per doc: for the trailers naming the doc, and for
+    the malformed ones. Held for one command only: `check_doc` on its own, as `commit` calls
+    it, reads the ref each time, because the ref moves between its calls."""
+    outer = getattr(_TOUCH_LOGS, "held", None)
+    _TOUCH_LOGS.held = {} if outer is None else outer
+    try:
+        yield
+    finally:
+        _TOUCH_LOGS.held = outer
+
+
 def touches_since(doc_slug, since_iso, rev=None):
     """
     {entry_id: (iso, subject)} for `Touches:` trailers naming THIS doc, landed after
@@ -683,7 +705,13 @@ def touches_since(doc_slug, since_iso, rev=None):
     # cannot be amended without rewriting shared history, so refusing over it names something
     # nobody can act on.
     args += [rev or CANONICAL_REF]
-    rc, blob, _ = git(args)
+    held = getattr(_TOUCH_LOGS, "held", None)
+    if held is not None and tuple(args) in held:
+        rc, blob = 0, held[tuple(args)]
+    else:
+        rc, blob, _ = git(args)
+        if held is not None and rc == 0:
+            held[tuple(args)] = blob
     if rc != 0 or not blob:
         return out, bad
     for rec in blob.split("\x1e"):
@@ -722,6 +750,7 @@ PLATE_ONLY_RE = re.compile(
     r"^(?:#{1,6}\s|\*\*Status:\*\*|\*\*Owner:\*\*|\*\*Depends:\*\*|\*\*Touches:\*\*|"
     r"\*\*Attested-by:\*\*|\*\*Reviewed:\*\*|\*\*Enriched:\*\*|\*\*Opened:\*\*|"
     r"\*\*Priority:\*\*|"
+    r"\*\*Class:\*\*|"
     r"\|\s*\*\*(?:Last updated|Commissioned|Driven by|Canonical copy|Verify it is current"
     r"|Open on)\b|"
     r"\|\s*\*\*\[|\|\s*\|\s*\|\s*$|\|-{3,}\|"
@@ -750,33 +779,163 @@ def _generated_lines(sha, doc_name):
 
 _CREATED_CACHE = {}
 
+# An entry's heading, as a line a commit added.
+_ADDED_HEAD_RE = re.compile(r"^\+#{1,6}\s+.*?(?<![A-Za-z0-9])"
+                            r"([A-Z]{1,3}(?:\d+[a-z]?|-[A-Z][A-Z0-9]*\d*))\s+-\s")
+# Raise this when _ADDED_HEAD_RE or the diff options below change: a store written under another
+# number is not read.
+_CREATED_STORE_VERSION = 1
+# How many commits one `git log` reads. Each call has git()'s 60 s to itself, and what it read is
+# kept, so a first read on a busy machine moves forward even when a later call runs out of time.
+_CREATED_CHUNK = 300
+
+
+def _created_store_path(doc_name):
+    """Where the entry ids each commit added to `doc_name` are kept, or None for "keep nothing".
+
+    None in a shallow clone. Its oldest commit has no parent to be compared with, so its diff
+    shows every entry as added there, and a store would keep that after the history was fetched.
+    """
+    rc, out, _ = git(["rev-parse", "--is-shallow-repository", "--path-format=absolute",
+                      "--git-common-dir"])
+    rows = out.split("\n")
+    if rc != 0 or len(rows) != 2 or rows[0].strip() != "false" or not rows[1].strip():
+        return None
+    return (Path(rows[1].strip()) / "orchdoc-created"
+            / (re.sub(r"[^A-Za-z0-9._-]", "_", doc_name) + ".json"))
+
+
+def _created_store_sum(doc_name, added):
+    text = json.dumps([_CREATED_STORE_VERSION, doc_name, added], sort_keys=True)
+    return _hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_created_store(path, doc_name):
+    """{commit id: [entry ids it added]} from the store, or {} when it is missing, cut short,
+    altered, or written by another version. The sum covers all of it, so a store is used whole
+    or not at all."""
+    if path is None:
+        return {}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        added = d["added"]
+        if (d["version"] == _CREATED_STORE_VERSION and isinstance(added, dict)
+                and d["sum"] == _created_store_sum(doc_name, added)):
+            return added
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):  # git still has the answer
+        pass
+    return {}
+
+
+def _save_created_store(path, doc_name, added):
+    """Add `added` to the store. Several sessions check at once, so what another one saved since
+    is kept, and the file is replaced whole. A save that fails costs a later read, nothing else."""
+    if path is None:
+        return
+    tmp = None
+    try:
+        path.parent.mkdir(exist_ok=True)
+        both = dict(_read_created_store(path, doc_name), **added)
+        fd, tmp = tempfile.mkstemp(prefix=path.stem + "-", suffix=".tmp", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"version": _CREATED_STORE_VERSION,
+                       "sum": _created_store_sum(doc_name, both), "added": both}, f)
+        _replace_retry(tmp, str(path))
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _ids_added_by(shas, doc_name):
+    """({commit id: [entry ids whose heading it added to `doc_name`]}, "") for `shas`, read from
+    git, or (None, why) when git did not answer for every one of them."""
+    # `histogram`: a commit that reorders entries must not report every moved heading as newly
+    # added - see WHAT A COMMIT DID TO A NEEDLE. It also shrinks this read on a reorder.
+    rc, blob, err = git(["log", "--no-walk=unsorted", "--format=%x1e%H", "--unified=0",
+                       "--diff-algorithm=histogram", "-p"] + shas + ["--", doc_name],
+                      keep_ws=True)
+    if rc != 0:
+        return None, err or "git log ended with %s" % rc
+    out, ids = {}, None
+    want = set(shas)
+    for ln in blob.split("\n"):
+        # A diff line starts with "+", "-", "@" or a header word, so this is a new commit.
+        if ln.startswith("\x1e"):
+            ids = out.setdefault(ln[1:].strip(), [])
+            continue
+        m = _ADDED_HEAD_RE.match(ln)
+        if m and ids is not None and m.group(1) not in ids:
+            ids.append(m.group(1))
+    return (out, "") if set(out) == want else (None, "git log left out some commits")
+
+
+#: {doc name: [why, {ids of never-reviewed entries judged without a time}]} for a doc whose
+#: creation times could not be read. `say_unread_creation_times` prints it and empties it.
+UNREAD_CREATION = {}
+
+
+def say_unread_creation_times(say=print):
+    """Say which docs were checked without knowing when their entries were written, once each.
+    Every command that prints E-STALEPROSE results calls this, whatever codes it was asked for."""
+    for doc_name, (why, ids) in sorted(UNREAD_CREATION.items()):
+        if not ids:
+            continue
+        say("")
+        say("  [WARN]  %s: git could not say when its entries were written (%s)."
+            % (doc_name, why))
+        say("          %d entr%s never reviewed: %s." % (
+            len(ids), "y was" if len(ids) == 1 else "ies were", ", ".join(sorted(ids)[:12])
+            + (" and %d more" % (len(ids) - 12) if len(ids) > 12 else "")))
+        say("          Each was measured from its Opened date, or from the start of history when")
+        say("          it has none, so E-STALEPROSE may name entries that are current. Run the command again.")
+    UNREAD_CREATION.clear()
+
+
+def _nothing_landed(ref, err):
+    """True when a history read failed because there is no history to read: this is no repo, or
+    it has no such ref. Then no entry has landed, which is an answer and not a failed read."""
+    if "not a git repository" in err:
+        return True
+    rc, out, err = git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+    return rc == 1 and not out and not err
+
 
 def _creation_times(doc_name, ref=None):
-    """{entry_id: iso} - when each entry's heading FIRST appeared on `ref`.
+    """{entry_id: iso} - when each entry's heading FIRST appeared on `ref` - or None when git
+    could not be read, with the reason in UNREAD_CREATION.
     """
     key = (doc_name, ref or CANONICAL_REF)
     if key in _CREATED_CACHE:
         return _CREATED_CACHE[key]
     out = {}
-    # `histogram`: a commit that reorders entries must not report every moved heading as newly
-    # added - see WHAT A COMMIT DID TO A NEEDLE. It also shrinks this read on a reorder.
-    rc, blob, _ = git(["log", "--format=%x1e%cI", "--unified=0", "--diff-algorithm=histogram",
-                       "-p", ref or CANONICAL_REF, "--", doc_name])
-    if rc == 0 and blob:
-        head = re.compile(r"^\+#{1,6}\s+.*?(?<![A-Za-z0-9])"
-                          r"([A-Z]{1,3}(?:\d+[a-z]?|-[A-Z][A-Z0-9]*\d*))\s+-\s")
-        for rec in blob.split("\x1e"):
-            if not rec.strip():
-                continue
-            lines = rec.split("\n")
-            when = lines[0].strip()
-            if not when:
-                continue
-            for ln in lines[1:]:
-                m = head.match(ln)
-                if m:
-                    out[m.group(1)] = when      # newest first, so the last write is the first
-    _CREATED_CACHE[key] = out
+    rc, blob, err = git(["log", "--format=%H %cI", ref or CANONICAL_REF, "--", doc_name])
+    why = "" if rc == 0 or _nothing_landed(key[1], err) else err or "git log ended with %s" % rc
+    commits = [ln.split(" ", 1) for ln in blob.split("\n") if ln.strip()] if rc == 0 else []
+    if commits:
+        store = _created_store_path(doc_name)
+        added = _read_created_store(store, doc_name)
+        missing = [sha for sha, _when in commits if sha not in added]
+        for i in range(0, len(missing), _CREATED_CHUNK):
+            got, why = _ids_added_by(missing[i:i + _CREATED_CHUNK], doc_name)
+            if got is None:
+                commits = []
+                break
+            added.update(got)
+            _save_created_store(store, doc_name, got)
+        for sha, when in commits:
+            for eid in added[sha]:
+                out[eid] = when.strip()     # newest first, so the last write is the first
+    if why:
+        # The end of the message: a timeout quotes the whole command first.
+        UNREAD_CREATION[doc_name] = [(why.strip().split("\n")[-1])[-90:].strip(), set()]
+        out = None
+    _CREATED_CACHE[key] = out       # a failed read too: the next entry must not wait for it again
     return out
 
 
@@ -785,8 +944,14 @@ def entry_created(doc_name, eid, ref=None):
 
     None means UNLANDED, which is a different fact from "old": nothing on the ref can have
     moved under an entry the ref has never carried. Callers turn None into now.
+
+    Raises LookupError when git could not be read. That is a third fact, and a caller that took
+    it for None would call the entry new.
     """
-    return _creation_times(doc_name, ref).get(eid)
+    times = _creation_times(doc_name, ref)
+    if times is None:
+        raise LookupError("git could not say when the entries of %s were written" % doc_name)
+    return times.get(eid)
 
 
 def _commit_role(sha, doc_name, eid):

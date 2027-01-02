@@ -50,7 +50,7 @@ except Exception:
 from lane_id import allocate, LANE_RE                       # noqa: E402
 
 try:
-    from workspace_paths import MAIN_CHECKOUT as _MAIN, SECRETS_DIR as _SECRETS_DIR  # noqa: E402
+    from workspace_paths import TOOLS_CHECKOUT as _MAIN, OWNER_KEYS_DIR as _SECRETS_DIR  # noqa: E402
 except Exception:  # a partial delivery: the usual layout under the home folder
     _MAIN = pathlib.Path.home() / "<your-workspace>"
     _SECRETS_DIR = _MAIN / ".shared" / "secrets"
@@ -128,6 +128,7 @@ def child_env(environ, child, token, may_spawn):
     when there is one, and the spawn grant only when this launch gives it."""
     env = dict(environ)
     env["ORCHDOC_LANE"] = child
+    env["CLAUDE_CODE_ENTRYPOINT"] = "cli"
     if token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token
 
@@ -190,6 +191,7 @@ def selftest():
         expect("the child does not inherit the grant", MAY_SPAWN_ENV in env, False)
         expect("the child gets the credential", env.get("CLAUDE_CODE_OAUTH_TOKEN"),
                "not-a-real-token")
+        expect("the child is marked as a CLI launch", env.get("CLAUDE_CODE_ENTRYPOINT"), "cli")
         expect("the rest of the environment passes through", env.get("KEEP"), "kept")
         expect("the parent's environment is left as it was", parent_env, before)
         env = child_env(parent_env, sub, "", True)

@@ -10,6 +10,8 @@ def cmd_restamp(args):
         return 2
     if refuse_if_not_mine(doc, "restamp", getattr(args, "not_mine", False)):
         return 1
+    if refuse_if_stale_copy(doc, "restamp", getattr(args, "allow_stale", False)):
+        return 1
 
     why = (args.because or "").strip()
     if len(why) < MIN_ATTESTATION_CHARS or RUBBER_STAMP_RE.match(why):
@@ -95,6 +97,11 @@ def _warn_repeat_mover(doc, eid, why):
     print("         Worth asking once: is the cause still the cause, or just the last answer?")
 
 
+def _own_end(e, entries):
+    end = _entry_end(e)
+    return min([x["line"] - 1 for x in entries if e["line"] < x["line"] <= end] + [end])
+
+
 def write_restamp(doc, eid, why, who, stamp):
     """Record one attestation on `eid` BENEATH its plate line in `doc`. The write, alone.
 
@@ -122,7 +129,7 @@ def write_restamp(doc, eid, why, who, stamp):
     # `reviewed_of` would read the wrap as continuation prose. Collapse it here, once.
     why = re.sub(r"\s+", " ", why).strip()
 
-    end = e["line"] + len(e["body"].splitlines())
+    end = _own_end(e, entries)
     si = None
     for i in range(e["line"] - 1, min(end, len(lines))):
         if "**Status:**" in lines[i]:
@@ -181,6 +188,7 @@ def write_restamp(doc, eid, why, who, stamp):
     stamps.sort(key=lambda s: s[0], reverse=True)
 
     new_block = others + [render_stamp(*s) for s in stamps]
+    replaced = lines[si:fi]             # rebuilt below, every stamp of it kept in `stamps`
 
     if no_status:
         # The Reviewed date rides on the stamp itself, which is the only record there is.
@@ -196,7 +204,7 @@ def write_restamp(doc, eid, why, who, stamp):
 
         lines[si] = new_status
         lines[si + 1:fi] = new_block
-    write_doc(doc, "\n".join(lines) + "\n", expect=_before_txt)
+    write_doc(doc, "\n".join(lines) + "\n", expect=_before_txt, removes=replaced)
 
     after, _ = parse_entries(doc.read_text(encoding="utf-8").splitlines())
     got = next((reviewed_of(x["body"]) for x in after if x["id"] == eid), (None, None))
@@ -212,8 +220,95 @@ def write_restamp(doc, eid, why, who, stamp):
     return 0
 
 
+_RULING_LINE_RE = re.compile(r"^\*\*Resolved [^*]*\*\*\s*")
+_FIELD_LINE_RE = re.compile(r"^\*\*[A-Z][^*]*:\*\*")
+
+
+def _own_rulings(lines, eid):
+    """`stop` is one past its last line: the paragraph ends at a blank line, at the next field, and
+    before a list, a heading, a quote or a table, because a box under a ruling belongs to
+    the entry. A line in a code block is an example."""
+    entries, _ = parse_entries(lines)
+    e = next((x for x in entries if x["id"] == eid), None)
+    if e is None:
+        return []
+    fenced, end, out = fenced_lines(lines), min(_own_end(e, entries), len(lines)), []
+    for j in range(e["line"], end):
+        if j in fenced or not lines[j].startswith("**Resolved "):
+            continue
+        k = j + 1
+        while (k < end and lines[k].strip() and not _FIELD_LINE_RE.match(lines[k])
+               and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#|>|\||```|~~~|<)", lines[k])):
+            k += 1
+        out.append((j, k))
+    return out
+
+
+def _same_ruling(lines, start, text):
+    """How many lines from `start` hold exactly the ruling `text` (already through
+    `sanitize_body`), or 0 when they hold another one."""
+    want = text.split("\n")
+    have = [_RULING_LINE_RE.sub("", lines[start])] + lines[start + 1:start + len(want)]
+    return len(want) if [h.rstrip() for h in have] == [w.rstrip() for w in want] else 0
+
+
+def _second_ruling_refusal(eid, status, earlier):
+    """The refusal for a `resolve` that would put another ruling over the one on record."""
+    return ("[REFUSE] %s is already %s and carries a ruling. Nothing was written. This resolve "
+            "would replace:\n\n%s\n\n"
+            "         To change only what it rests on, leave --ruling out:\n"
+            "           orchdoc.py resolve --doc <doc> %s --depends \"<ids>\"\n"
+            "         To replace the ruling, keep what still holds of the text above in the new "
+            "one and add --replace.\n"
+            "         To add to it, write a note: orchdoc.py note --doc <doc> %s ..."
+            % (eid, status, "\n".join("           " + x for x in earlier), eid, eid))
+
+
+def _depends_span(lines, eid):
+    """(start, stop) of `eid`'s own Depends field with its wrapped lines, or None."""
+    entries, _ = parse_entries(lines)
+    e = next((x for x in entries if x["id"] == eid), None)
+    if e is None:
+        return None
+    fenced, end = fenced_lines(lines), min(_own_end(e, entries), len(lines))
+    for j in range(e["line"], end):
+        if j not in fenced and DEPENDS_RE.match(lines[j]):
+            k = j + 1
+            while (k < end and lines[k].strip()
+                   and not lines[k].lstrip().startswith(("**", "- ", "* ", "#", ">", "|", "```"))):
+                k += 1
+            return j, k
+    return None
+
+
+def apply_depends(lines, eid, depends, doc_name="the doc"):
+    """-> None, or the refusal text. The Status, the ruling and its time stay as they are.
+    """
+    entries, _ = parse_entries(lines)
+    match = [e for e in entries if e["id"] == eid]
+    if not match:
+        return "[REFUSE] no entry with id %s in %s" % (eid, doc_name)
+    if len(match) > 1:
+        return "[REFUSE] id %s appears %d times - fix E-DUPID first" % (eid, len(match))
+    e = match[0]
+    if (status_of(e["body"]) or "").upper() not in TERMINAL_STATUS:
+        return ("[REFUSE] %s is %s, so resolving it needs --ruling. --depends without --ruling "
+                "changes only the Depends line of an entry that is already closed."
+                % (eid, status_of(e["body"]) or "without a Status"))
+    line = "**Depends:** %s" % sanitize_field(refuse_if_too_long(depends, 200, "depends"), 200)
+    span = _depends_span(lines, eid)
+    if span:
+        lines[span[0]:span[1]] = [line]
+        return None
+    for k in range(e["line"], min(_own_end(e, entries), len(lines))):
+        if STATUS_RE.search(lines[k]):
+            lines.insert(k + 1, line)
+            return None
+    return "[REFUSE] entry %s has no Status line to put a Depends line under" % eid
+
+
 def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="orchestrator",
-                  stamp=None, doc_name="the doc", allow_open_boxes=False):
+                  stamp=None, doc_name="the doc", allow_open_boxes=False, replace=False):
     """The edit `resolve` makes, on `lines` (changed in place). -> None, or the refusal text.
     """
     stamp = stamp or _now_iso()
@@ -226,6 +321,13 @@ def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="or
     e = match[0]
 
     status = status.upper()
+    text = sanitize_body(ruling)
+    was_closed = (status_of(e["body"]) or "").upper() in TERMINAL_STATUS
+    rulings = _own_rulings(lines, eid)
+    if (rulings and was_closed and status in TERMINAL_STATUS and not replace
+            and not _same_ruling(lines, rulings[0][0], text)):
+        return _second_ruling_refusal(eid, status_of(e["body"]),
+                                      lines[rulings[0][0]:rulings[0][1]])
     if status in TERMINAL_STATUS:
         _s, _t = e["line"] - 1, _entry_end(e)
         if eid[:1] == "Q" and status in ("RESOLVED", "ANSWERED"):
@@ -233,9 +335,10 @@ def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="or
         _boxes = open_boxes("\n".join(lines[_s:_t]))
         if _boxes and not allow_open_boxes:
             return open_box_refusal(eid, status, _boxes, e["line"])
-        e = [x for x in parse_entries(lines)[0] if x["id"] == eid][0]
+        entries, _ = parse_entries(lines)
+        e = [x for x in entries if x["id"] == eid][0]
     changed = False
-    end = e["line"] + len(e["body"].splitlines())
+    end = _own_end(e, entries)
     for i in range(e["line"], min(end, len(lines))):
         m = STATUS_RE.search(lines[i])
         if not m:
@@ -257,14 +360,21 @@ def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="or
                     r"\1 ", lines[h]).rstrip()
                 hashes, _, rest = bare.partition(" ")
                 lines[h] = "%s %s %s" % (hashes, want_mark, rest.strip())
-        note = "**Resolved %s:** %s" % (stamp, sanitize_body(ruling))
-        end_i = e["line"] + len(e["body"].splitlines())
-        existing = [j for j in range(e["line"], min(end_i, len(lines)))
-                    if lines[j].startswith("**Resolved ")]
-        if existing:
-            lines[existing[0]] = note
-            for j in reversed(existing[1:]):
-                del lines[j]
+        note = "**Resolved %s:** %s" % (stamp, text)
+        rulings = _own_rulings(lines, eid)
+        if rulings:
+            first, stop = rulings[0]
+            same = _same_ruling(lines, first, text)
+            for j, _stop in reversed(rulings[1:]):
+                n = _same_ruling(lines, j, text)
+                if n:                                   # a copy a retry left behind
+                    del lines[j:j + n]
+            if same and was_closed and status in TERMINAL_STATUS:
+                pass                                    # on record already, with its own time
+            elif same or (was_closed and status in TERMINAL_STATUS):
+                lines[first:max(stop, first + same)] = [note]     # `replace`, or the same words
+            else:
+                lines[first:first] = [note, ""]         # reopened: the earlier ruling stays
         else:
             lines.insert(i + 1, "")
             lines.insert(i + 2, note)
@@ -281,26 +391,28 @@ def apply_resolve(lines, eid, status, ruling, depends=None, adopt=False, who="or
         lines.insert(e["line"] + 1, field)
         lines.insert(e["line"] + 2, "")
         lines.insert(e["line"] + 3,
-                     "**Resolved %s:** %s" % (stamp, sanitize_body(ruling)))
+                     "**Resolved %s:** %s" % (stamp, text))
         changed = True
 
+    def _mine(most):
+        es, _ = parse_entries(lines)
+        return range(e["line"], min(_own_end([x for x in es if x["id"] == eid][0], es),
+                                    e["line"] + most, len(lines)))
     if changed:
         att = ("**Attested-by:** %s at %s - ruled in this session; the ruling text above "
                "states what was decided and the Depends edge states what it rests on"
                % (sanitize_field(who, 40), stamp))
-        if not any(l.startswith("**Attested-by:**")
-                   for l in lines[e["line"]:e["line"] + 8]):
-            for k in range(e["line"], min(len(lines), e["line"] + 8)):
+        if not any(lines[k].startswith("**Attested-by:**") for k in _mine(8)):
+            for k in _mine(8):
                 if lines[k].startswith("**Status:**"):
                     lines.insert(k + 1, att)
                     break
 
     if changed and depends:
         dep_line = "**Depends:** %s" % sanitize_field(refuse_if_too_long(depends, 200, "depends"), 200)
-        already = any(l.startswith("**Depends:**")
-                      for l in lines[e["line"]:e["line"] + 6])
+        already = any(lines[k].startswith("**Depends:**") for k in _mine(6))
         if not already:
-            for k in range(e["line"], min(len(lines), e["line"] + 6)):
+            for k in _mine(6):
                 if lines[k].startswith("**Status:**"):
                     lines.insert(k + 1, dep_line)
                     break
@@ -327,7 +439,8 @@ def _resolve_for_reader(args, doc):
     eid = args.id
     status = (args.status or "").upper()
     if undo_in is None and status not in _rs.STATUS_FOR.values():
-        _note_fail(args, "the Reader marks an entry %s" % " or ".join(sorted(_rs.STATUS_FOR.values())))
+        _note_fail(args, "the Reader sets an entry to one of %s"
+                   % ", ".join(sorted(_rs.STATUS_FOR.values())))
         return 2
     # The clock time in the ruling is left out of the resend key: the page sends the same click
     # again with the same id after the minute has turned, and that must still be one change.
@@ -336,7 +449,9 @@ def _resolve_for_reader(args, doc):
         _note_fail(args, "only Done can close an entry with every box ticked as finished")
         return 2
     _what = {"cmd": "resolve", "id": eid, "status": status,
-             "ruling": re.sub(r"at \d\d:\d\d PT", "at HH:MM PT", args.ruling or ""),
+             # Defer and Bring back also name the date, which can turn between resends.
+             "ruling": re.sub(r"(?:on \d{4}-\d\d-\d\d )?at \d\d:\d\d PT", "at HH:MM PT",
+                              args.ruling or ""),
              "depends": args.depends, "undo": undo_in}
     if close:
         _what["close"] = close
@@ -386,7 +501,7 @@ def _resolve_for_reader(args, doc):
         _job = _queue_job(args, doc, message, _removed,
                           {"op": "today", "nid": None, "today": op}, _new, pre=raw)
         try:
-            write_doc(doc, _new)
+            write_for_reader(doc, _new)
         except BaseException:
             _drop_job(_job, doc)
             raise
@@ -435,14 +550,32 @@ def cmd_resolve(args):
         return 2
     if refuse_if_not_mine(doc, "resolve", getattr(args, "not_mine", False)):
         return 1
+    only_depends = args.ruling is None
+    replace = getattr(args, "replace", False)
+    if only_depends and (not (args.depends or "").strip() or args.adopt or replace
+                         or getattr(args, "json", False) or args.status.upper() != "RESOLVED"):
+        _note_fail(args, "resolve needs --ruling \"<what was decided, and by whom>\". Only "
+                         "`--depends \"<ids>\"` with no other change may leave it out: that "
+                         "changes the Depends line of a closed entry. Nothing was written.")
+        return 2
     if getattr(args, "json", False):
         return _resolve_for_reader(args, doc)
+    if refuse_if_stale_copy(doc, "resolve", getattr(args, "allow_stale", False)):
+        return 1
     for _attempt in (0, 1):
         _before_txt = doc.read_text(encoding="utf-8")
         lines = _before_txt.splitlines()
 
-        err = apply_resolve(lines, args.id, args.status, args.ruling, args.depends, args.adopt,
-                            os.environ.get("CLAUDE_ORCH_ID", "orchestrator"), None, doc.name)
+        _dep = _depends_span(lines, args.id)
+        _dep_was = lines[_dep[0]:_dep[1]] if _dep else []
+        _had = _own_rulings(lines, args.id)
+        _had = lines[_had[0][0]:_had[0][1]] if _had and replace else []
+        if only_depends:
+            err = apply_depends(lines, args.id, args.depends, doc.name)
+        else:
+            err = apply_resolve(lines, args.id, args.status, args.ruling, args.depends,
+                                args.adopt, os.environ.get("CLAUDE_ORCH_ID", "orchestrator"),
+                                None, doc.name, replace=replace)
         if err:
             print(err, file=sys.stderr)
             if "open box" in err and "cannot be marked" in err:
@@ -464,6 +597,19 @@ def cmd_resolve(args):
                   % (doc.name, args.id), file=sys.stderr)
 
     after, _ = parse_entries(doc.read_text(encoding="utf-8").splitlines())
+    if only_depends:
+        _now = doc.read_text(encoding="utf-8").splitlines()
+        _sp = _depends_span(_now, args.id)
+        want = "**Depends:** %s" % sanitize_field(args.depends, 200)
+        if not _sp or _now[_sp[0]] != want:
+            print("[FAILED] the Depends line of %s in %s is not the one given after the write."
+                  % (args.id, doc.name), file=sys.stderr)
+            return 1
+        print("[DEPENDS] %s in %s: %s   (verified by re-reading the file)"
+              % (args.id, doc.name, want))
+        print("          was: %s" % (" ".join(x.strip() for x in _dep_was) or "no Depends line"))
+        print("          its Status and its ruling are unchanged")
+        return 0
     got = next((status_of(x["body"]) for x in after if x["id"] == args.id), None)
     if got != status:
         print("[FAILED] %s still reads %s in %s after the write - the edit did NOT take."
@@ -475,6 +621,16 @@ def cmd_resolve(args):
     print("[RESOLVED] %s -> %s  in %s   (verified by re-reading the file)"
           % (args.id, status, doc.name))
     print("           edited in place; no second heading created")
+    if _had:
+        print("           --replace: this ruling was replaced:")
+        for x in _had:
+            print("             " + x)
+    if args.depends and _dep_was and _dep_was != ["**Depends:** " + sanitize_field(args.depends,
+                                                                                   200)]:
+        print("           --depends was NOT written, because the entry has: %s"
+              % " ".join(x.strip() for x in _dep_was))
+        print("           To change it: orchdoc.py resolve --doc %s %s --depends \"%s\""
+              % (args.doc, args.id, args.depends))
     print()
     print("NEXT: run `orchdoc.py plate --doc %s` so every derived view updates." % args.doc)
     _e = next((x for x in after if x["id"] == args.id and not x.get("archived")), None)

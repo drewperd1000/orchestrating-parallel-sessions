@@ -226,6 +226,11 @@ def _validate(item, workspace, trusted=False, parse_fn=None):
         try:
             ws = Path(workspace).resolve()
             root = (ws / data["root"].replace("\\", "/")).resolve()
+            if os.name != "nt":        # Windows refuses a name that is too long in resolve()
+                try:
+                    root.stat()
+                except (FileNotFoundError, NotADirectoryError, PermissionError):
+                    pass
         except (OSError, ValueError, RuntimeError) as e:
             _bad("root cannot be resolved: %s" % str(e)[:80])
         try:

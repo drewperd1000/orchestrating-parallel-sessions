@@ -299,7 +299,7 @@ spy=PW("spy",spy); draftRestore=PW("draftRestore",draftRestore); starPaint=PW("s
 todayRefresh=PW("todayRefresh",todayRefresh); noteWire=PW("noteWire",noteWire);
 obShow=PW("obShow",obShow); obSend=PW("obSend",obSend); obDone=PW("obDone",obDone);
 obPut=PW("obPut",obPut); todayBadge=PW("todayBadge",todayBadge); nsTag=PW("nsTag",nsTag);
-entrySettled=PW("entrySettled",entrySettled);
+entrySettled=PW("entrySettled",entrySettled); tailAdd=PW("tailAdd",tailAdd);
 var railE=document.getElementById("rail-entries"),
     pane=document.getElementById("pane"),
     railD=document.getElementById("rail-docs"),
@@ -548,6 +548,7 @@ function findBox(sec,kind,nid){
   return null;
 }
 function secFor(root,forId){
+  if(root===pane){ tailNeedDom(forId); }
   var all=root.querySelectorAll(".notes[data-notes-for]");
   for(var i=0;i<all.length;i++){
     if(all[i].getAttribute("data-notes-for")===forId){ return all[i]; } }
@@ -823,6 +824,10 @@ var OB_TITLE="On its way to the OrchDoc on this computer. You can keep working: 
 var OB_WHO={"/note":"Note from the human","/instruct":"Instruction from the human"};
 function obPut(r){ OBM[r.cid]=r;
   try{ window.localStorage.setItem(OB+r.cid,JSON.stringify(r)); }catch(e){} }
+/* Stored again, then read back: false when the browser holds no copy of this save, so that
+   leaving the page would lose it. */
+function obKept(r){ obPut(r);
+  try{ return window.localStorage.getItem(OB+r.cid)!==null; }catch(e){ return false; } }
 function obDel(cid){ delete OBM[cid];
   try{ window.localStorage.removeItem(OB+cid); }catch(e){} }
 function obAll(){
@@ -837,6 +842,7 @@ function obAll(){
     .sort(function(a,b){ return (a.t||0)-(b.t||0); });
 }
 function obEntrySel(slug,id){
+  tailNeed(slug,id);   
   return 'article.entry[data-doc="'+CSS.escape(slug||"")+'"][data-id="'+CSS.escape(id||"")+'"]';
 }
 /* The change on screen, in its entry, with where it is. */
@@ -876,10 +882,15 @@ function obShow(r,state,text,title){
 }
 
 function obDedupe(){
+  /* The TYPED text (data-raw), not textContent: a saved body draws a link as its label and a
+     picture as no text at all, so the two textContents differ. Line ends and outer space are
+     what the server may change. */
+  function typed(n){ var b=n.querySelector(".note-b");
+    return b?String(b.getAttribute("data-raw")||b.textContent).replace(/\r\n?/g,"\n").trim():""; }
   [].slice.call(pane.querySelectorAll(".note[data-ob]:not([data-nid])")).forEach(function(p){
-    var sec=p.parentNode, pb=p.querySelector(".note-b"), t=pb?pb.textContent:"", dup=false;
+    var sec=p.parentNode, t=typed(p), dup=false;
     if(sec&&t){ [].slice.call(sec.querySelectorAll(".note[data-nid]")).forEach(function(n){
-      var b=n.querySelector(".note-b"); if(b&&b.textContent===t){ dup=true; } }); }
+      if(typed(n)===t){ dup=true; } }); }
     if(dup){ p.setAttribute("data-dup","1"); } else { p.removeAttribute("data-dup"); }
   });
 }
@@ -977,7 +988,7 @@ function obDone(r,j){
     var s2=document.querySelector("#docins .docins-say");
     if(s2&&view===r.doc){ s2.innerHTML='Sent to '+esc(r.doc)+' as <a href="#'+esc(r.doc)+'/'+
       esc(id)+'">'+esc(id)+'</a>.'+esc(where);
-      pane.style.setProperty("--docins-h",document.getElementById("docins").offsetHeight+"px"); }
+      docinsH(document.getElementById("docins").offsetHeight); }
     
     entryInsert(r.doc,id);
     return; }
@@ -1047,10 +1058,23 @@ function obRefused(r,why,j){
 /* The entry's row in the list takes the level of the entry just drawn: the attribute the priority
    menu reads, and the small chip. */
 function prioRow(slug,id,nav){
-  var row=railE.querySelector('.ebtn[data-doc="'+CSS.escape(slug)+'"][data-id="'+CSS.escape(id)+'"]');
-  if(!row||!nav){ return; }
+  if(!nav){ return; }
   var t=document.createElement("template"); t.innerHTML=String(nav).trim();
   var nw=t.content.querySelector(".ebtn"); if(!nw){ return; }
+  
+  IDX.forEach(function(r){ if(r.d===slug&&r.i===id){
+    r.c=nw.getAttribute("data-sclass"); r.p=nw.getAttribute("data-plate")==="1"?1:0;
+    r.df=nw.getAttribute("data-deferred")==="1"?1:0; } });
+  var row=railE.querySelector('.ebtn[data-doc="'+CSS.escape(slug)+'"][data-id="'+CSS.escape(id)+'"]');
+  if(!row){ return; }
+  ["data-status","data-sclass","data-plate","data-deferred"].forEach(function(a){
+    var v=nw.getAttribute(a);
+    if(v===null){ row.removeAttribute(a); } else { row.setAttribute(a,v); } });
+  var dot=row.querySelector(".dot"), ndot=nw.querySelector(".dot");
+  if(dot&&ndot){ dot.className=ndot.className; }
+  var pin=row.querySelector(".pin"), npin=nw.querySelector(".pin");
+  if(pin&&!npin){ pin.parentNode.removeChild(pin); }
+  if(!pin&&npin){ row.appendChild(npin); }
   var lv=nw.getAttribute("data-prio");
   if(lv===null){ row.removeAttribute("data-prio"); } else { row.setAttribute("data-prio",lv); }
   var was=row.querySelector(".plv"), now=nw.querySelector(".plv");
@@ -1131,7 +1155,7 @@ function entryInsert(slug,id,cb0){
     var fresh=t.content.querySelector("article.entry");
     if(!fresh){ cb(false); return; }
     var prev=j.after?pane.querySelector(obEntrySel(slug,j.after)):null;
-    if(!prev){ var all=pane.querySelectorAll("article.entry"); prev=all.length?all[all.length-1]:null; }
+    if(!prev){ tailAll(); var all=pane.querySelectorAll("article.entry"); prev=all.length?all[all.length-1]:null; }
     if(prev){ prev.parentNode.insertBefore(fresh,prev.nextSibling); } else { pane.appendChild(fresh); }
     if(j.nav&&!railE.querySelector('.ebtn[data-id="'+CSS.escape(id)+'"]')){
       var nt=document.createElement("template"); nt.innerHTML=String(j.nav).trim();
@@ -1211,6 +1235,7 @@ function noteStateSaved(body,p,j){
 }
 function nsNote(slug,entry,nid){
   if(!slug||!nid){return null;}
+  tailNeed(slug,entry);
   return pane.querySelector('.notes[data-notes-doc="'+CSS.escape(slug)+'"]'+
     (entry?'[data-notes-id="'+CSS.escape(entry)+'"]':"")+
     ' .note[data-nid="'+CSS.escape(nid)+'"]');
@@ -1219,6 +1244,7 @@ function nsNote(slug,entry,nid){
 function nsFind(slug,entry,nid){
   if(nid){ return nsNote(slug,entry,nid); }
   if(!slug||!entry){return null;}
+  tailNeed(slug,entry);
   return pane.querySelector('article.entry[data-doc="'+CSS.escape(slug)+'"][data-id="'+
     CSS.escape(entry)+'"]');
 }
@@ -1311,6 +1337,7 @@ function nsPaint(){
   });
   Object.keys(NS.refused).forEach(function(job){
     var d=NS.refused[job];
+    tailNeed(d.slug,d.entry);
     var sec=pane.querySelector('.notes[data-notes-doc="'+CSS.escape(d.slug||"")+'"]'+
       '[data-notes-id="'+CSS.escape(d.entry||"")+'"]');
     if(!sec||sec.querySelector('[data-refused="'+CSS.escape(job)+'"]')){return;}
@@ -1488,13 +1515,17 @@ function starMark(el,on){ el.classList.toggle("on",on); el.textContent=on?"\u260
   el.title=on?"Unstar":"Star this item"; }
 function starPaint(root){
   if(!root){return;}
+  
+  var kept={}, one=document.createElement("span");
+  starSet().forEach(function(k){ kept["="+k]=1; });
+  one.className="star"; one.setAttribute("role","button"); one.setAttribute("tabindex","0");
+  one.setAttribute("data-star",""); starMark(one,false);
   root.querySelectorAll(".ebtn").forEach(function(b){
     var d=b.getAttribute("data-doc"), i=b.getAttribute("data-id"), j=b.getAttribute("data-jump");
     if(!d&&j){ var p=j.split("/"); d=p[0]; i=p[1]; }
     if(!d||!i||b.querySelector(".star")){return;}
-    var s=document.createElement("span"); s.className="star"; s.setAttribute("role","button");
-    s.setAttribute("tabindex","0"); s.setAttribute("data-star",d+"/"+i);
-    starMark(s,starOn(d,i)); b.appendChild(s);
+    var s=one.cloneNode(true); s.setAttribute("data-star",d+"/"+i);
+    if(kept["="+d+"/"+i]){ starMark(s,true); } b.appendChild(s);
   });
 }
 function starClick(ev){
@@ -1554,12 +1585,19 @@ function crossFetch(term,my){
 /* Starred items in OTHER docs, under the rail, while the Starred filter is on. */
 function crossStarred(){
   var s=starSet();
-  var hits=IDX.filter(function(r){ return r.d!==view&&s.indexOf(r.d+"/"+r.i)>=0; });
+  crossList("Starred in other docs",
+            IDX.filter(function(r){ return r.d!==view&&s.indexOf(r.d+"/"+r.i)>=0; }));
+}
+
+function crossDeferred(){
+  crossList("Deferred in other docs",IDX.filter(function(r){ return r.d!==view&&r.df; }));
+}
+function crossList(label,hits){
   if(!hits.length){hideCross();return;}
   if(!crossBox){ crossBox=document.createElement("div");
     crossBox.id="cross"; railE.parentNode.insertBefore(crossBox,railE);}
   crossBox.classList.remove("hid");
-  crossBox.innerHTML='<div class="sec">Starred in other docs &middot; '+hits.length+'</div>'+
+  crossBox.innerHTML='<div class="sec">'+label+' &middot; '+hits.length+'</div>'+
     hits.map(function(r){
       return '<button type="button" class="ebtn" data-jump="'+r.d+'/'+r.i+'">'+
         '<span class="dot '+r.c+'"></span><span class="eid">'+r.d+' '+r.i+'</span>'+
@@ -1569,9 +1607,18 @@ function crossStarred(){
 }
 
 var DIK="claude-orchdoc-reader-docins|";
+
+var DOCINS_H=".entry,.notes.live>[data-note-tools],.notes.live>.note-edit", docinsHNow=null;
+function docinsH(px){
+  if(px===docinsHNow){ return; }
+  docinsHNow=px;
+  var st=document.getElementById("docins-h");
+  if(!st){ st=document.createElement("style"); st.id="docins-h"; document.head.appendChild(st); }
+  st.textContent=px===null?"":DOCINS_H+"{--docins-h:"+px+"px}";
+}
 function docInsWire(){
   var old=document.getElementById("docins"); if(old){old.remove();}
-  pane.style.removeProperty("--docins-h");
+  docinsH(null);
   if(!NOTE_TOKEN||!view||view===PLATE||view===PLATEPRIO||view===SCRIPTS||view===TODAY||view==="rule"){return;}
   var d=view, w=document.createElement("div"); w.id="docins"; w.className="docins";
   w.innerHTML='<div class="docins-row"><textarea rows="1" '+
@@ -1579,10 +1626,10 @@ function docInsWire(){
     '<button type="button" class="nbtn act">Instruct '+d+'</button></div>'+
     '<div class="docins-say" aria-live="polite"></div>';
   pane.insertBefore(w,pane.firstChild);
-  pane.style.setProperty("--docins-h",w.offsetHeight+"px");
+  docinsH(w.offsetHeight);
   
   if(window.ResizeObserver){ try{ new ResizeObserver(function(){
-    if(w.isConnected&&w.offsetHeight){ pane.style.setProperty("--docins-h",w.offsetHeight+"px"); }
+    if(w.isConnected&&w.offsetHeight){ docinsH(w.offsetHeight); }
   }).observe(w); }catch(e){} }
   var ta=w.querySelector("textarea"), btn=w.querySelector("button"),
       say=w.querySelector(".docins-say");
@@ -1658,7 +1705,7 @@ function lzWire(){
   if(LZM.timer){ clearTimeout(LZM.timer); }
   LZM={doc:view,term:"",ids:null,asked:"",timer:null};
   var stubs=pane.querySelectorAll("article.entry[data-lazy]");
-  if(!stubs.length||!window.IntersectionObserver){ if(stubs.length){ lzFill(stubs); } return; }
+  if((!stubs.length&&!TAIL)||!window.IntersectionObserver){ if(stubs.length){ lzFill(stubs); } return; }
   LZ.obs=new IntersectionObserver(function(es){
     
     var got=[]; es.forEach(function(e){ if(e.isIntersecting&&lzHit(e.target)){ got.push(e.target); } });
@@ -1869,7 +1916,7 @@ document.addEventListener("submit",function(ev){
 });
 
 var MARKED={};
-function mkWord(c){ return c==="done"?"Done":"Superseded"; }
+function mkWord(c){ return c==="done"?"Done":c==="defer"?"Deferred":c==="back"?"Open":"Superseded"; }
 function mkClose(e){ var f=e&&e.querySelector(".mk-confirm"); if(f){ f.parentNode.removeChild(f); } }
 function mkOpen(b){
   var d=b.getAttribute("data-doc"), id=b.getAttribute("data-id"), ch=b.getAttribute("data-mark");
@@ -1881,7 +1928,8 @@ function mkOpen(b){
   f.innerHTML='<span class="mk-q"></span><input type="text" name="reason" maxlength="200" '+
     'autocomplete="off"><button type="submit" class="nbtn primary">Confirm</button>'+
     '<button type="button" class="nbtn" data-mk-cancel="1">Cancel</button>';
-  f.querySelector(".mk-q").textContent="Mark "+id+" "+mkWord(ch)+"?";
+  f.querySelector(".mk-q").textContent=ch==="defer"?"Defer "+id+"?":
+    ch==="back"?"Bring "+id+" back?":"Mark "+id+" "+mkWord(ch)+"?";
   f.reason.setAttribute("aria-label",ch==="superseded"?"Superseded by (optional)":"Reason (optional)");
   f.reason.placeholder=ch==="superseded"?"Superseded by (optional)":"Reason (optional)";
   var m=e.querySelector(":scope > .meta");
@@ -1973,7 +2021,8 @@ function markPaint(){
     if(!e||e.querySelector(".mk-undo")){return;}
     if(obAll().some(function(x){ return x.path==="/today"&&x.doc===p[0]&&x.id===p[1]; })){return;}
     var d=document.createElement("div"); d.className="mk-undo";
-    d.appendChild(document.createTextNode("You marked this "+mkWord(m.label)+"."));
+    d.appendChild(document.createTextNode(m.label==="defer"?"You deferred this.":
+      m.label==="back"?"You brought this back.":"You marked this "+mkWord(m.label)+"."));
     if(m.undo){
       var u=document.createElement("button"); u.type="button"; u.className="nbtn";
       u.setAttribute("data-mk-undo","1"); u.setAttribute("data-doc",p[0]);
@@ -2001,6 +2050,7 @@ function applyTest(n,term){
     var s=n.getAttribute("data-sclass"), p=n.getAttribute("data-plate")==="1",
         k=n.getAttribute("data-kind");
     if(filt==="plate"&&!p){return false;}
+    if(filt==="deferred"&&n.getAttribute("data-deferred")!=="1"){return false;}
     if(filt==="open"&&s!=="open"){return false;}
     if(filt==="resolved"&&s!=="done"){return false;}
     if(filt==="findings"&&k!=="F"&&k!=="S"){return false;}
@@ -2014,12 +2064,14 @@ function applyTest(n,term){
     return true;
   }
 }
+function filtering(){ return filt!=="all"||!!prioSel.value||!!(q.value||"").trim(); }
 function apply(){
   var term=(q.value||"").trim().toLowerCase();
   var all=scopeAll.getAttribute("aria-pressed")==="true";
   var shown=0,total=0;
   function test(n){ return applyTest(n,term); }
   if(term||prioSel.value){ drawAll(); }   
+  if(filtering()){ tailAll(); }           
   railE.querySelectorAll(".ebtn").forEach(function(n){
     total++; var ok=test(n); n.classList.toggle("hid",!ok); if(ok){shown++;}});
   pane.querySelectorAll(".entry").forEach(function(n){
@@ -2053,6 +2105,7 @@ function apply(){
   nm.classList.toggle("hid",shown!==0);
   if(all&&term){crossSearch(term);}
   else if(filt==="starred"){crossStarred();}
+  else if(filt==="deferred"){crossDeferred();}
   else{hideCross();}
   textSearch(term,all);
 }
@@ -2153,7 +2206,7 @@ function drift(e,off){
 function jump(dom,off){
   /* A link to an entry the chosen priority level hides: the level is let go, or the link would
      land nowhere. */
-  var hidE=document.getElementById(dom);
+  var hidE=byDom(dom);
   if(hidE&&prioSel.value&&hidE.classList.contains("hid")){ prioSel.value=""; apply(); }
   var e=document.getElementById(dom);
   if(!e){return false;}
@@ -2199,25 +2252,87 @@ function readPlace(){
 
 var asking={}, loads=0;
 
-var DRAW={gen:0,n:0}, DRAW_FIRST=4, DRAW_MS=25, RAIL_FIRST=60, RAIL_STEP=300;
+var DRAW={gen:0,n:0}, DRAW_FIRST=4, DRAW_MS=25, RAIL_FIRST=60, RAIL_STEP=100;
+
+var TAIL=null, TAIL_MIN=400000, TAIL_FIRST=60000, TAIL_MS=16, TAIL_CUT="</article>";
+/* The first place at or after `from` where the HTML of a doc's view can be cut; its end if none. */
+function tailCut(s,from){
+  var k=from;
+  while((k=s.indexOf(TAIL_CUT,k))>=0){ k+=TAIL_CUT.length;
+    if(s.startsWith('<article class="entry',k)||s.startsWith('<h2 class="grouphead',k)){ return k; } }
+  return s.length;
+}
+/* What of the view `d` goes into the pane now. `revs` comes with a doc's own view only, and names
+   its entries. A view opened with a filter on is put in whole, as before. */
+function tailStart(doc,d){
+  TAIL=null;
+  var s=d.body||"";
+  if(!d.revs||!d.revs.ids||s.length<TAIL_MIN||filtering()){ return s; }
+  var at=tailCut(s,TAIL_FIRST);
+  if(at<s.length){ TAIL={doc:doc,s:s,at:at,n:100000,ids:d.revs.ids}; }
+  return s.slice(0,at);
+}
+/* Puts in the part up to `end`, wired. */
+function tailAdd(end){
+  var T=TAIL, d=document.createElement("div"), f=document.createDocumentFragment(),
+      nm=document.getElementById("nonemsg"), i, es, st;
+  d.innerHTML=T.s.slice(T.at,end); T.at=end;
+  if(end>=T.s.length){ TAIL=null; }
+  for(i=0;i<d.children.length;i++){ d.children[i].classList.add("later"); }
+  noteWire(d);
+  es=[].slice.call(d.querySelectorAll(".entry")); st=es.filter(lzIs);
+  while(d.firstChild){ f.appendChild(d.firstChild); }
+  i=waiting(pane)||f.firstElementChild;
+  pane.insertBefore(f,nm&&nm.parentNode===pane?nm:null);
+  pane._drawnTo=i;   /* the part goes in before the last child, where waiting() may have ended */
+  if(obs){ es.forEach(function(e){ obs.observe(e); }); }
+  if(LZ.obs){ st.forEach(function(e){ LZ.obs.observe(e); }); } else if(st.length){ lzFill(st); }
+}
+function tailStep(){
+  var t=performance.now(), T=TAIL; tailAdd(tailCut(T.s,T.at+T.n));
+  T.n=Math.max(20000,Math.min(400000,Math.round(T.n*TAIL_MS/Math.max(1,performance.now()-t))));
+}
+function tailAll(){ if(TAIL){ tailAdd(TAIL.s.length); } }
+function tailTo(mark){ var k=TAIL.s.indexOf(mark,TAIL.at); if(k>=0){ tailAdd(tailCut(TAIL.s,k)); } }
+/* The entry `id` of doc `slug` (or, with no id, all of it) is about to be looked for. */
+function tailNeed(slug,id){
+  if(!TAIL||slug!==TAIL.doc){ return; }
+  if(!id){ tailAll(); return; }
+  if(TAIL.ids[id]!==undefined){ tailTo(' data-doc="'+slug+'" data-id="'+id+'" data-status="'); }
+}
+function tailNeedDom(dom){
+  if(TAIL&&dom&&dom.indexOf("entry-"+TAIL.doc+"-")===0){ tailTo(' id="'+dom+'" data-doc="'); } }
+function byDom(dom){ tailNeedDom(dom); return document.getElementById(dom); }
 function drawing(){ return pane.hasAttribute("data-drawing"); }
 /* Tells the scroll-jump record (PERF_JS) that the pane's next big move is the Reader's own. */
 function markOwnScroll(top){
   if(window.__perf){ window.__perf.own={id:pane.id,top:top,t:performance.now()}; } }
 function drawDone(){ DRAW.gen++; pane.removeAttribute("data-drawing"); }
-function waiting(box){ return box.querySelector(":scope>.later"); }
+
+function waiting(box){
+  var e=box._drawnTo;
+  if(!e||e.parentNode!==box){ e=box.firstElementChild; }
+  while(e&&!e.classList.contains("later")&&e.nextElementSibling){ e=e.nextElementSibling; }
+  box._drawnTo=e;
+  return e&&e.classList.contains("later")?e:null;
+}
 function drawLater(){
   drawDone();
-  var k=pane.children, r=railE.children, big=k.length>60, longRail=r.length>RAIL_FIRST*2;
+  var k=pane.children, r=railE.children, big=!!TAIL||k.length>60, longRail=r.length>RAIL_FIRST*2;
   if(!big&&!longRail){ return; }
   if(big){ for(var i=DRAW_FIRST;i<k.length;i++){ k[i].classList.add("later"); } }
   
   if(longRail){ for(var j=RAIL_FIRST;j<r.length;j++){ r[j].classList.add("later"); } }
   pane.setAttribute("data-drawing","1");
-  var gen=DRAW.gen, started=false; DRAW.n=4;
+  var gen=DRAW.gen, started=false, turn=false; DRAW.n=4;
   function step(){
     if(gen!==DRAW.gen){ return; }
     if(document.hidden){ drawAll(); return; }
+    
+    if(asking[view]&&performance.now()-(asking[view].t0||0)<1000){ window.setTimeout(step,50); return; }
+    /* a step of its own for each part put in, after the step that draws */
+    turn=!turn;
+    if(TAIL&&!turn){ tailStep(); window.setTimeout(step,0); return; }
     var t=performance.now();
     reveal(railE,RAIL_STEP);
     if(!drawSome(DRAW.n)){ return; }
@@ -2243,11 +2358,14 @@ function reveal(box,n){
 }
 /* Draws the next n children of the pane; false once nothing is left to draw anywhere. */
 function drawSome(n){
-  if(reveal(pane,n)||waiting(railE)){ return true; }
+  var more=reveal(pane,n);
+  if(!more&&TAIL){ tailStep(); reveal(pane,n); return true; }
+  if(more||waiting(railE)){ return true; }
   drawDone(); return false;
 }
 function drawAll(){
   if(!drawing()){ return; }
+  tailAll();
   [pane,railE].forEach(function(box){
     box.querySelectorAll(":scope>.later").forEach(function(e){ e.classList.remove("later"); }); });
   drawDone();
@@ -2267,7 +2385,7 @@ function drawThrough(el){
 /* Draws until the view is tall enough to stand at scrollTop `px`. */
 function drawTo(px){
   var n=2;
-  while(waiting(pane)&&pane.scrollHeight<px+3*Math.max(pane.clientHeight,600)){
+  while((TAIL||waiting(pane))&&pane.scrollHeight<px+3*Math.max(pane.clientHeight,600)){
     drawSome(n); n=Math.min(64,n*2); }
 }
 /* Drops a view so the next load() reads it again: after a save, the request already on its way
@@ -2293,7 +2411,7 @@ function load(doc,then,restore){
     b.setAttribute("aria-current",b.getAttribute("data-doc")===doc?"true":"false");});
   function paint(d){
     var st0=pane.scrollTop;
-    railE.innerHTML=d.nav; pane.innerHTML=d.body; cur=null;
+    railE.innerHTML=d.nav; pane.innerHTML=tailStart(doc,d); cur=null;
     
     drawLater(); if(restore&&st0){ drawTo(st0); }
     revBase(doc,d);
@@ -2305,6 +2423,13 @@ function load(doc,then,restore){
   }
   if(cache[doc]){paint(cache[doc]);return;}
   railE.innerHTML='<div class="count">loading...</div>';
+  ask(doc);
+  asking[doc].then(function(d){ if(mine===loads&&view===doc){ paint(d); } })
+    .catch(function(e){ if(mine===loads&&view===doc){
+      railE.innerHTML='<div class="count">failed: '+e+'</div>'; } });
+}
+/* The one request for a view not held: asking[doc] is it until it is answered. */
+function ask(doc){
   if(!asking[doc]){
     
     /* revDrop keeps CREV[doc] at the answer from before this read, which is what the view is
@@ -2316,12 +2441,14 @@ function load(doc,then,restore){
           if(tb){ tb.textContent=d.count; tb.classList.toggle("zero",!d.count); } }
         return d; });
     var gone=function(){ if(asking[doc]===req){ delete asking[doc]; } };
-    asking[doc]=req; req.then(gone,gone);
+    req.t0=performance.now(); asking[doc]=req; req.then(gone,gone);
   }
-  asking[doc].then(function(d){ if(mine===loads&&view===doc){ paint(d); } })
-    .catch(function(e){ if(mine===loads&&view===doc){
-      railE.innerHTML='<div class="count">failed: '+e+'</div>'; } });
 }
+
+railD.addEventListener("pointerdown",function(ev){
+  var b=ev.pointerType==="mouse"&&ev.button===0&&ev.target.closest&&ev.target.closest("[data-doc].dbtn"),
+      d=b&&b.getAttribute("data-doc");
+  if(d&&d!==view&&!cache[d]){ ask(d); } });
 
 var PLATE="__plate__", SCRIPTS="__scripts__", TODAY="__today__", PLATEPRIO="__plateprio__";
 function docOf(seg){
@@ -2352,7 +2479,7 @@ function route(first){
     var pl=readPlace();
     if(pl&&pl.doc){
       load(pl.doc,function(){
-        if(pl.entry&&document.getElementById(pl.entry)){jump(pl.entry,pl.off);}
+        if(pl.entry&&byDom(pl.entry)){jump(pl.entry,pl.off);}
         else if(pl.scroll){drawTo(pl.scroll); pane.scrollTop=pl.scroll;}
       },true);
       return;
@@ -2379,7 +2506,7 @@ function route(first){
   } else {
     var pl1=(first&&isReload())?readPlace():null;
     if(pl1&&pl1.doc===docOf(p[0])&&pl1.entry){
-      load(docOf(p[0]),function(){ if(document.getElementById(pl1.entry)){ jump(pl1.entry,pl1.off); } },true);
+      load(docOf(p[0]),function(){ if(byDom(pl1.entry)){ jump(pl1.entry,pl1.off); } },true);
     } else { load(docOf(p[0])); }
   }
 }
@@ -2391,7 +2518,7 @@ document.addEventListener("click",function(ev){
      al.hash===location.hash&&al.pathname===location.pathname&&al.host===location.host&&
      (!al.target||al.target==="_self")){
     var lp=al.hash.replace(/^#/,"").split("/");
-    if(lp.length===2&&lp[0]===view&&document.getElementById("entry-"+lp[0]+"-"+lp[1])){
+    if(lp.length===2&&lp[0]===view&&byDom("entry-"+lp[0]+"-"+lp[1])){
       ev.preventDefault(); jump("entry-"+lp[0]+"-"+lp[1]); return; } }
   var d=ev.target.closest&&ev.target.closest("[data-doc].dbtn");
   if(d){ var s=d.getAttribute("data-doc");
@@ -2588,6 +2715,8 @@ window.addEventListener("beforeunload",function(e){
   pane.querySelectorAll(".note-edit").forEach(function(b){
     var ta=b.querySelector("textarea");
     if(ta&&unsaved(b)&&!draftPut(b,ta.readOnly)){ lost=true; } });
+  
+  Object.keys(OBM).forEach(function(c){ if(!obKept(OBM[c])){ lost=true; } });
   if(lost){ e.preventDefault(); e.returnValue=""; }
 });
 window.addEventListener("hashchange",function(ev){
@@ -2599,6 +2728,7 @@ window.addEventListener("hashchange",function(ev){
       history.replaceState(null,"",asked); }
   }catch(e){}
   var h=(location.hash||"").replace(/^#/,""); var p=h.split("/");
+  if(p.length===2){ tailNeed(p[0],p[1]); }   
   if(p.length===2&&p[0]===view&&document.getElementById("entry-"+p[0]+"-"+p[1])){
     jump("entry-"+p[0]+"-"+p[1]); }
   else { if(STALE[view]){ forget(view); delete STALE[view]; view=null; } route(); }

@@ -823,6 +823,18 @@ def read_index(fm):
     return value, where, None
 
 
+def _drop_bare_metadata(lines):
+    """Remove each `metadata:` line that no indented line follows: the field was all it held."""
+    i = 0
+    while i < len(lines):
+        if _META_LINE.match(lines[i].rstrip("\r")):
+            rest = [b.rstrip("\r") for b in lines[i + 1:] if b.strip()]
+            if not rest or not rest[0].startswith(" "):
+                del lines[i]
+                continue
+        i += 1
+
+
 def fm_set_index(fm, value):
     """Write `memory_index: <value>` as the top-level line and remove a copy nested under
     `metadata:`, so the note carries the field once - the writers' half of `read_index`.
@@ -835,6 +847,7 @@ def fm_set_index(fm, value):
     if spans["metadata"]:
         s, e, _ind = spans["metadata"]
         del lines[s:e]
+        _drop_bare_metadata(lines)
         spans = _index_spans(lines)
     if spans["top"]:
         s, e = spans["top"]

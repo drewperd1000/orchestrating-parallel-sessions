@@ -398,6 +398,7 @@ def cmd_done(args):
 
     st["reports"].append(entry)
     st["i"] += 1
+    st["before"], st["before_step"] = doc.read_text(encoding="utf-8"), st["i"]
     if st["i"] >= len(st["steps"]):
         st["finished"] = True
         save(args.doc, st)
@@ -1334,7 +1335,18 @@ def _runs_root(slug):
 
 
 def _run_dir(slug):
-    return _runs_root(slug) / _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    """A new folder, made here so no other run can take it. Two runs in one second shared one, and
+    the second's manifest replaced the first's, with the ids of the lanes it had started."""
+    first = _runs_root(slug) / _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path, n = first, 1
+    first.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            path.mkdir()          # fails when the folder is there, so one process gets each name
+            return path
+        except FileExistsError:
+            n += 1
+            path = first.with_name("%s-%02d" % (first.name, n))    # sorts after `first`, for open_run
 
 
 def save_manifest(run_dir, manifest):
@@ -1743,6 +1755,7 @@ def cmd_fresh_run(args):
         print("resuming %s: %d of %d batch(es) still pending" % (
             run_dir, waiting, len(manifest["batches"])))
     else:
+        run_dir = None
         try:
             src = _source()
             # A dry run writes to a scratch folder, so a later real `run` never resumes it.
@@ -1752,6 +1765,8 @@ def cmd_fresh_run(args):
             seed = fresh_seed(src, args.doc, args.now, args.batch, snapshot=snapshot)
             text = src.text(seed["name"])
         except SweepError as ex:
+            if run_dir is not None:
+                run_dir.rmdir()         # still empty: write_run has not run
             return _print_err(ex)
         manifest = write_run(seed, run_dir, text)       # BEFORE any lane starts
         print(_seed_summary(seed))

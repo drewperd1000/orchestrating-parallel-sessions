@@ -185,6 +185,9 @@ and does not inherit the updater's gathering bugs.
 about the document.** An audit with no input is a rubber stamp that cost a worker. Establish
 which case you are in before concluding anything.
 
+**The auditor writes its report to the template in [The audit report](#the-audit-report)**,
+including the **NOT READ** list.
+
 ## The strongest form: one fresh worker per section
 
 ```bash
@@ -225,6 +228,20 @@ central an entry is has to say which of the two it means.
   evidence is worth nothing - it is indistinguishable from not having looked.
 - Anything the audit finds either fixed, or filed as an entry with an owner. **Not narrated in
   chat and left there** - that is the failure the decision doc exists to remove.
+
+## The audit report
+
+The report ends with this section, in every audit:
+
+```
+## NOT READ
+- files: <path>, ... (or "none")
+- entries: <id>, ... (or "none")
+- sections: <heading, or line range>, ... (or "none")
+```
+
+List everything in scope that you did not read, including what you only searched or ran a
+script over. A reader takes whatever is not listed as checked.
 
 ## Closing the turn the audit ran in
 

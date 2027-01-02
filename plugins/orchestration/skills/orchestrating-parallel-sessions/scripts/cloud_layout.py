@@ -57,18 +57,21 @@ CLAUDE_MD = CLOUD_DIR + "/global-rules.md"
 RETIRED_COPIES = (CLOUD_DIR + "/CLAUDE.md",)
 MEMORY_DIR = CLOUD_DIR + "/memory"
 MEMORY_INDEX = MEMORY_DIR + "/MEMORY.md"
+SKILLS_DIR = CLOUD_DIR + "/skills"
 HOOKS_JSON = CLOUD_DIR + "/hooks.json"
 MANIFEST_JSON = CLOUD_DIR + "/MANIFEST.json"
 HOOK_STATUS_JSON = CLOUD_DIR + "/hook-status.json"
 HOOK_MODES_JSON = CLOUD_DIR + "/hook-modes.json"
 BUILD_RULES = CLOUD_DIR + "/BUILD-RULES.md"
 
-GENERATED_COPIES = (CLAUDE_MD, MEMORY_DIR) + RETIRED_COPIES
+LAUNCH_LOCK_FREE = "launch lock: free, this launch only waits for its session now"
+
+GENERATED_COPIES = (CLAUDE_MD, MEMORY_DIR, SKILLS_DIR) + RETIRED_COPIES
 
 
 def is_generated_copy(path):
-    """True when `path` is .shared/cloud/global-rules.md, .shared/cloud/memory or anything under
-    it, or a retired copy (.shared/cloud/CLAUDE.md).
+    """True when `path` is .shared/cloud/global-rules.md, .shared/cloud/memory, .shared/cloud/skills
+    or anything under those two, or a retired copy (.shared/cloud/CLAUDE.md).
 
     `path` may be absolute or relative, a str or a Path, with either slash. The test is on a run
     of path parts, so it holds in any checkout, worktree or sandbox. `.shared/cloud` itself is
@@ -85,6 +88,7 @@ def is_generated_copy(path):
 OUT_CLAUDE_MD = "global-rules.md"
 OUT_MEMORY_DIR = "memory"
 OUT_MEMORY_INDEX = "memory/MEMORY.md"
+OUT_SKILLS_DIR = "skills"
 OUT_HOOKS_JSON = "hooks.json"
 OUT_HOOK_MODES = "hook-modes.json"
 

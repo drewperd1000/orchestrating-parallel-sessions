@@ -191,12 +191,12 @@ def owner_of(text):
     return m.group(1) if m else None
 
 
-def harvest(base=None, skipped=None):
-    """Every artifact carrying route-tags, a facet, or an ownership marker, less the LEFTOVERS:
-    untracked files whose path origin/main's history deleted (leftover_files.py). `base` and
-    `skipped` mean what they mean for dev_docs_index.harvest: the land step's pinned commit
-    (strict), or None (origin/main; everything kept when the test cannot run, as before).
-    """
+#: entry_of's answer for a tombstoned artifact.
+TOMBSTONED = "tombstoned"
+
+
+def _facet_words():
+    """The function that gives a text's cross-listed facet words."""
     try:
         from facets import declared, FACETS
     except Exception:                     # never let a decoration break the map
@@ -217,11 +217,53 @@ def harvest(base=None, skipped=None):
                     out.add(val.lower())
                     out |= {a.lower() for a in table.get(val, []) if " " not in a}
         return out
+    return facet_words
+
+
+def _tombstone_open():
+    """knowledge_gate's tombstone pattern, or None when that module cannot be loaded."""
     try:
         from knowledge_gate import TOMBSTONE_OPEN
     except Exception:                     # never let a decoration break the map
-        TOMBSTONE_OPEN = None
+        return None
+    return TOMBSTONE_OPEN
 
+
+_READERS = {}
+
+
+def entry_of(p, t):
+    if not _READERS:
+        _READERS.update(facet_words=_facet_words(), tombstone=_tombstone_open())
+    if _READERS["tombstone"] is not None and _READERS["tombstone"].search(t):
+        return TOMBSTONED
+    facet_words = _READERS["facet_words"]
+    decl = declares(t, TAG_RE, p)
+    tags = {w.lower().strip(",.") for w in decl.split()} if decl else set()
+    fac = facet_words(t[:8000])
+    owner = owner_of(t)
+    sot = sot_of(t, p)
+    if tags or fac or owner or sot:
+        return {"tags": tags, "facets": fac, "owner": owner, "sot": sot}
+    return None
+
+
+def vendors_of(p, t):
+    """The platforms one file declares, in order: what _vendor_rows() counts."""
+    from facets import declared
+    # Same rule as the tag read above: a facet declared past 8000 characters was declared.
+    # The region is computed once and handed to `declared`, so this reader and the router
+    # cannot disagree about what counts as a declaration.
+    return [w for v in declared(outside_fences(declaration_region(t, p)), "platform")
+            for w in v.replace(",", " ").split()]
+
+
+def harvest(base=None, skipped=None):
+    """Every artifact carrying route-tags, a facet, or an ownership marker, less the LEFTOVERS:
+    untracked files whose path origin/main's history deleted (leftover_files.py). `base` and
+    `skipped` mean what they mean for dev_docs_index.harvest: the land step's pinned commit
+    (strict), or None (origin/main; everything kept when the test cannot run, as before).
+    """
     from corpus import files as corpus_files
     out = []
     tombstoned = []
@@ -234,18 +276,13 @@ def harvest(base=None, skipped=None):
             t = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        entry = entry_of(p, t)
         # A receipt, not a silent drop: the count is printed, so a page that shrinks says why.
-        if TOMBSTONE_OPEN is not None and TOMBSTONE_OPEN.search(t):
+        if entry == TOMBSTONED:
             tombstoned.append(p)
             continue
-        decl = declares(t, TAG_RE, p)
-        tags = {w.lower().strip(",.") for w in decl.split()} if decl else set()
-        fac = facet_words(t[:8000])
-        owner = owner_of(t)
-        sot = sot_of(t, p)
-        if tags or fac or owner or sot:
-            out.append({"kind": kind, "path": p, "tags": tags, "facets": fac,
-                        "owner": owner, "sot": sot})
+        if entry:
+            out.append({"kind": kind, "path": p, **entry})
     if tombstoned:
         print("   %d tombstoned artifact(s) excluded from the map (route.py still forwards them):"
               % len(tombstoned))
@@ -337,7 +374,7 @@ def _section(slug, arts, direct_only=False):
 def _vendor_rows(arts):
     """the vendor sub-cornerstones, derived from the facet vocabulary rather than authored."""
     try:
-        from facets import PLATFORMS, declared
+        from facets import PLATFORMS
     except Exception:
         return []
     counts = {}
@@ -346,12 +383,8 @@ def _vendor_rows(arts):
             t = a["path"].read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Same rule as the tag read above: a facet declared past 8000 characters was declared.
-        # The region is computed once and handed to `declared`, so this reader and the router
-        # cannot disagree about what counts as a declaration.
-        for v in declared(outside_fences(declaration_region(t, a["path"])), "platform"):
-            for w in v.replace(",", " ").split():
-                counts[w] = counts.get(w, 0) + 1
+        for w in vendors_of(a["path"], t):
+            counts[w] = counts.get(w, 0) + 1
     L = ["## Vendors", "",
          "Generated from `facets_vocabulary.json`, never authored here - a vendor is a FACET, "
          "not a cornerstone, so there is exactly one place to add one. A platform showing "

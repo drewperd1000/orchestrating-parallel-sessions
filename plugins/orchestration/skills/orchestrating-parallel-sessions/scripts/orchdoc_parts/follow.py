@@ -22,7 +22,11 @@ def _republish_mirrors(landed):
                             "--sync", "--cache-only"],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=180, creationflags=flags())
-        tail = [l for l in (r.stdout or "").splitlines() if "synced" in l or "still" in l]
+        said = (r.stdout or "").splitlines()
+        for l in said:
+            if "sync: writes into" in l:
+                print("   %s" % l.strip())
+        tail = [l for l in said if "synced" in l or "still" in l]
         for l in tail[-3:]:
             print("   %s" % l.strip())
         if not tail:
@@ -114,7 +118,7 @@ def _fl_norm(path):
 def _fl_tracked_changes(top):
     """The repo paths `git status` shows changed, tracked files only (an untracked file is not
     counted), or None when git fails."""
-    rc, out, _ = _fl_git(top, ["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+    rc, out, _ = _fl_git(top, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=no"])
     if rc != 0:
         return None
     paths, fields, i = [], out.split("\0"), 0

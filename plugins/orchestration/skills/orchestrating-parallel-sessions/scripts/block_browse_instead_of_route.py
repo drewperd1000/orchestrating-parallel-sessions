@@ -164,7 +164,12 @@ def _selftest():
     # The dispatch: a whole-workspace grep is refused THROUGH this hook, and an ordinary command
     # is not. `run` is stubbed so the check never writes the real wave-through file.
     import io
-    import block_whole_tree_grep as wtg
+    try:
+        import block_whole_tree_grep as wtg
+    except ImportError:      # a copy published without that hook has no dispatch to check
+        print("selftest: %d case(s), %d failure(s); dispatch not checked, "
+              "block_whole_tree_grep.py is not here" % (len(FIRE) + len(PASS), bad))
+        return 1 if bad else 0
     real_run, real_stdin = wtg.run, sys.stdin
     try:
         for cmd, stub, want in (("grep -rn x .", 2, 2), ("git status", 0, 0)):

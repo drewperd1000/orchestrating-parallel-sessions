@@ -24,7 +24,12 @@ Import and use; never re-derive:
   MEM             CLAUDE_MEMORY_DIR         CLAUDE_HOME / projects / <project_slug(MAIN_CHECKOUT)>
                                             / memory; when CLAUDE_WORKSPACE chose WS, the main
                                             checkout of the workspace holding this file instead
-  SECRETS_DIR     CLAUDE_SECRETS_DIR        MAIN_CHECKOUT / .shared / secrets
+  SECRETS_DIR     CLAUDE_SECRETS_DIR        MAIN_CHECKOUT / .shared / secrets; for a caller in
+                                            another known project, that project's own folder
+  TOOLS_CHECKOUT  CLAUDE_WORKSPACE (its     the main checkout holding THIS FILE, wherever the
+                  main checkout)            caller is
+  TOOLS_MEM       CLAUDE_MEMORY_DIR         the memory folder of TOOLS_CHECKOUT
+  OWNER_KEYS_DIR   CLAUDE_SECRETS_DIR        TOOLS_CHECKOUT / .shared / secrets
   WORKTREES_ROOT  CLAUDE_WORKTREES_ROOT     MAIN_CHECKOUT / .worktrees
   SCRIPTS         (follows WS)              WS / .shared / scripts
 
@@ -36,6 +41,9 @@ WS OR MAIN_CHECKOUT? They differ only when the caller runs inside a worktree.
   - MAIN_CHECKOUT is what exists once per machine and only in the main checkout: gitignored
     folders such as `<your-secrets-folder>`, `.git/hooks`, the sibling product repos, the worktrees
     folder, and the name of the memory folder.
+
+MAIN_CHECKOUT OR TOOLS_CHECKOUT? In a session of another project MAIN_CHECKOUT is that project's
+folder. A tool that serves every project finds its own scripts and sources with TOOLS_CHECKOUT.
 
 CLI:  workspace_paths.py          every name, and whether WS is a real workspace (exit 0 or 1)
       workspace_paths.py --json   every name as a JSON object (exit 0)
@@ -63,6 +71,7 @@ SLUG_MAX = 200                          # Claude Code's limit before it cuts and
 # toplevel -> git common dir, from the single `git rev-parse` call _from_git() makes, so the
 # main checkout costs no second git process in the usual case.
 _COMMON = {}
+_OWN = {}                               # __file__ -> _own_checkout(): asked twice per import
 
 
 def _key(p):
@@ -298,13 +307,104 @@ def resolve_memory(cwd=None):
     return _memory(resolve_main_checkout(cwd), resolve_claude_home())
 
 
-def _secrets(main):
-    return _env_path(ENV_SECRETS) or main / ".shared" / "secrets"
+def _own_checkout():
+    """The main checkout of the workspace that holds THIS FILE, wherever the caller is. The answer
+    of checkout_of(__file__), without importing checkout_lookup and with no git process."""
+    if __file__ not in _OWN:
+        _OWN[__file__] = _find_own_checkout()
+    return _OWN[__file__]
+
+
+def _find_own_checkout():
+    top = _from_file()
+    if top is None:
+        return _HISTORICAL_WS
+    common = _common_from_files(top) if (top / ".git").is_file() else None
+    if common is not None:
+        common = pathlib.Path(os.path.normpath(str(common)))
+        if common.name.lower() == ".git":
+            return common.parent
+    return top
+
+
+def resolve_tools_checkout():
+    """`$CLAUDE_WORKSPACE`'s main checkout when it is set, else the one that holds this file."""
+    override = _ws_override()
+    return main_checkout(override) if override is not None else _own_checkout()
+
+
+def _plainly_own(here, own):
+    """Is `here` inside `own` with no sign of another project between them? It saves reading the
+    project list (and loading json) on almost every import. A project kept inside `own` shows
+    itself by its config file or its `-root` folder; a worktree of `own` carries `own`'s config."""
+    d, own = os.path.realpath(here), _key(os.path.realpath(str(own)))
+    while True:
+        if _key(d) == own:
+            return True
+        if d.lower().endswith("-root"):
+            return False
+        if os.path.isfile(os.path.join(d, ".claude-project.json")):
+            common = (_common_from_files(d) if os.path.isfile(os.path.join(d, ".git")) else None)
+            if common is None or _key(common) != os.path.join(own, ".git"):
+                return False
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+
+
+def _root_beside(path, config_name):
+    """The session folder of a `<name>-root/<name>` layout that holds `path`, or None. For when
+    the project list cannot be read: a scratch folder beside the session holds no config."""
+    here = pathlib.Path(os.path.realpath(str(path)))
+    for d in [here] + list(here.parents):
+        if d.name.lower().endswith("-root"):
+            session = d / d.name[:-len("-root")]
+            if (session / config_name).is_file():
+                return session
+    return None
+
+
+def other_project_root(cwd=None):
+    """The session folder of the known project that holds `cwd` (default: the process's), when
+    that is not the project these scripts live in; None otherwise. Starts no git process and
+    never raises: this module is imported by hooks."""
+    try:
+        here = cwd if cwd is not None else os.getcwd()
+        own = _own_checkout()
+        if _plainly_own(here, own):
+            return None
+        import project_config
+        project = project_config.project_for(here)
+        root = (project["session_root"] if project
+                else _root_beside(here, project_config.CONFIG_NAME))
+        if not root or _key(root) == _key(own):
+            return None
+        return pathlib.Path(root)
+    except Exception:                   # a partial delivery, or a current directory that is gone
+        return None
+
+
+def _secrets(main, cwd=None):
+    chosen = _env_path(ENV_SECRETS)
+    if chosen is not None:
+        return chosen
+    if _ws_override() is None or _key(main) == _key(_own_checkout()):
+        main = other_project_root(cwd) or main
+    return main / ".shared" / "secrets"
 
 
 def resolve_secrets_dir(cwd=None):
     """Where the secrets folder is. A PATH ONLY: nothing here opens, lists or reads it."""
-    return _secrets(resolve_main_checkout(cwd))
+    return _secrets(resolve_main_checkout(cwd), cwd)
+
+
+def resolve_owner_keys_dir():
+    """Where the keys of the tools that serve every project are. A PATH ONLY, as above."""
+    chosen = _env_path(ENV_SECRETS)
+    if chosen is not None:
+        return chosen
+    return resolve_tools_checkout() / ".shared" / "secrets"
 
 
 def _worktrees(main):
@@ -322,9 +422,13 @@ CLAUDE_HOME = resolve_claude_home()
 MEM = _memory(MAIN_CHECKOUT, CLAUDE_HOME)
 SCRIPTS = WS / ".shared" / "scripts"
 SECRETS_DIR = _secrets(MAIN_CHECKOUT)
+TOOLS_CHECKOUT = resolve_tools_checkout()
+TOOLS_MEM = _memory(TOOLS_CHECKOUT, CLAUDE_HOME)
+OWNER_KEYS_DIR = resolve_owner_keys_dir()
 WORKTREES_ROOT = _worktrees(MAIN_CHECKOUT)
 
-NAMES = ("WS", "MAIN_CHECKOUT", "CLAUDE_HOME", "MEM", "SCRIPTS", "SECRETS_DIR", "WORKTREES_ROOT")
+NAMES = ("WS", "MAIN_CHECKOUT", "CLAUDE_HOME", "MEM", "SCRIPTS", "SECRETS_DIR", "OWNER_KEYS_DIR",
+         "TOOLS_CHECKOUT", "TOOLS_MEM", "WORKTREES_ROOT")
 ENV_NAMES = (ENV_WORKSPACE, ENV_MEMORY, ENV_HOME, ENV_CONFIG, ENV_SECRETS, ENV_WORKTREES)
 
 
@@ -341,7 +445,7 @@ if __name__ == "__main__":
     print("workspace paths")
     for n in NAMES:
         p = globals()[n]
-        # SECRETS_DIR: whether the path exists says nothing about what is in it
+        # SECRETS_DIR and OWNER_KEYS_DIR: whether the path exists says nothing about what is in it
         print("  %-14s = %s   (exists=%s)" % (n, p, p.exists()))
     print()
     for v in ENV_NAMES:

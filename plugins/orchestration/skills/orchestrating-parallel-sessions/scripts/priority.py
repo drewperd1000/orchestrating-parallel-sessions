@@ -93,11 +93,16 @@ def choice_norm(text):
     return next((c for c in CHOICES if c.lower() == t), None)
 
 
+RECORDED_RE = re.compile(r"(Critical|High) \(the human, (?:batch (R\d+)|(o\d+):(D\d+[a-z]?)), "
+                         r"(\d{1,2}:\d{2}) P[SD]?T (\d{4}-\d{2}-\d{2})\)")
+
+
 def choice_of(body):
     for m in _CHOICE_LINE.finditer(body or ""):
         if "(proposed" in m.group(1).lower():
             continue
-        c = choice_norm(m.group(1))
+        record = RECORDED_RE.fullmatch(m.group(1))
+        c = record.group(1) if record else choice_norm(m.group(1))
         if c:
             return c
     return None
@@ -111,6 +116,34 @@ def class_of(body):
         return CHOICE_CLASS[c]
     m = _CLASS_LINE.search(body or "")
     return m.group(1) if m else None
+
+
+# The night shift is opt-in: it takes only an entry that carries the field line
+# `**Night shift:** OK`, because an unattended run must not pick up a production release or a key
+# rotation. Fenced blocks and HTML comments are blanked first: a field line shown there is an
+# example, not a mark.
+_NIGHT_LINE = re.compile(r"^\*\*Night shift:\*\*[ \t]*(.*?)[ \t]*$", re.M)
+_SHOWN_BLOCK = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)|<!--.*?-->", re.M | re.S)
+
+
+def night_shift_ok(body):
+    """True when the entry's `**Night shift:**` field line says exactly OK. No line, any other
+    value, or two lines that disagree is False. Only a line that starts with the field counts, so
+    a mention in prose, a quotation, a code span or a checkbox does not."""
+    values = _NIGHT_LINE.findall(_SHOWN_BLOCK.sub("", body or ""))
+    return bool(values) and all(v == "OK" for v in values)
+
+
+# What `orchdoc.py add --kind work` writes after the letter when no --class was given. The letter
+# is a guess, so W-NOCLASS still reports the entry and the night shift does not take it.
+DEFAULT_CLASS_REASON = "default, not assessed"
+
+
+def is_default_class(body):
+    """True when the class in force is the unassessed one `add` wrote (no the human choice)."""
+    # Only the text straight after the letter counts, so "C - tooling; was default, not assessed"
+    # is an assessed class.
+    return not choice_of(body) and class_reason(body).startswith(DEFAULT_CLASS_REASON)
 
 
 def age_days(opened, today=None):
@@ -302,7 +335,7 @@ def effective_class(entry_id, body, sibling_bodies, doc=None):
 
 
 def classes_for_doc(entries, doc=None):
-    """({"A": [(id, body)], "B": [...], "C": [...], "D": [...]}, [ids with no class]).
+    """({"A": [(id, body)], "B": [...], "C": [...], "D": [...]}, [ids with no assessed class]).
 
     `entries` is [(id, body)] for the open W entries of one document, in document order;
     `doc` is that document's name (see `effective_class`).
@@ -312,7 +345,7 @@ def classes_for_doc(entries, doc=None):
     unclassed = []
     for eid, b in entries:
         groups[_lifted(eid, b, lifters)].append((eid, b))
-        if class_of(b) is None:
+        if class_of(b) is None or is_default_class(b):
             unclassed.append(eid)
     return groups, unclassed
 

@@ -33,6 +33,7 @@ import argparse
 import ast
 import os
 import datetime as dt
+import hashlib
 import json
 import pathlib
 import re
@@ -43,6 +44,9 @@ except ImportError:  # a partial delivery must not take the tool down
     def flags(extra=0):
         return extra
 import sys
+import time
+
+_STARTED = time.time()      # before any other module of ours is read; see HarvestStore
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -292,6 +296,260 @@ def _fm_field(text, name):
     return m.group(1).strip() if m else ""
 
 
+def _file_signals(kind, p):
+    """(signals, canonical terms, extras) that ONE file gives: which parts of it carry weight.
+
+    Everything here comes from the file's own text and name, which is what lets HarvestStore keep
+    the result. A signal that comes from another file (a MEMORY.md hook line) is added in harvest().
+    """
+    whole = _read(p)
+    t = whole[:PROSE_CAP[kind]]
+    if kind == "task":
+        return [(3, p.parent.name.replace("-", " ")),
+                (2, _fm_field(t, "description")),
+                (1, t)], _canon(t), {}
+    declared = [(3, declared_tags(whole, p)),
+                (3, Inherited(_subject_aliases(t))),
+                (2, _facet_aliases(t))]
+    if kind == "memory":
+        signals = [(3, p.stem.replace("_", " ").replace("-", " ")),
+                   (2, _fm_field(t, "description")),
+                   (2, _fm_field(t, "name").replace("-", " ")),
+                   (3, " ".join(CANONICAL_RE.findall(t))),
+                   (1, " ".join(re.findall(r"^#{1,3}\s+(.+)$", t, re.M)[:6]))]
+    elif kind == "script":
+        signals = [(3, p.stem.replace("_", " ")),
+                   (2, " ".join(t.split("\n")[:6]))]
+    elif kind == "skill":
+        signals = [(3, p.parent.name.replace("-", " ")),
+                   (2, _fm_field(t, "description"))]
+    else:                                   # doc, repo
+        signals = [(3, p.stem.replace("-", " ").replace("_", " ")),
+                   (1, " ".join(re.findall(r"^#{1,2}\s+(.+)$", t, re.M)[:4])),
+                   (1, t.split("\n\n")[1][:200] if "\n\n" in t else "")]
+    return signals + declared, _canon(t), _declared_extras(whole, p)
+
+
+class Indexed:
+    """One file's signals after counting: `words` (stem -> weight) and `own` (stems from its own text)."""
+
+    def __init__(self, words, own):
+        self.words, self.own = words, own
+
+
+def _add_file(add, kind, p):
+    """Give harvest() one file's signals, from the store when the file has not changed."""
+    if _STORE is None:
+        signals, canonical, extra = _file_signals(kind, p)
+        add(kind, p, signals, canonical=canonical, extra=extra)
+        return
+
+    def compute():
+        signals, canonical, extra = _file_signals(kind, p)
+        a = {"signals": signals, "path": p, "kind": kind}
+        index_words(a)
+        return {"words": a["words"], "lent": sorted(set(a["words"]) - a["own_stems"]),
+                "canonical": canonical, "extra": {k: v for k, v in extra.items() if v}}
+
+    kept = _STORE.remember(p, kind, compute)
+    add(kind, p, [(0, Indexed(kept["words"], set(kept["words"]).difference(kept["lent"])))],
+        canonical=kept["canonical"], extra=kept["extra"])
+
+
+class HarvestStore:
+    """
+    Every session start replays the fixtures, and that opened about 20,000 files to learn that
+    nearly all of them had not changed.
+
+    A file counts as unchanged when its size, modified time, change time and file number are all the
+    same. On Windows the change time is the creation time, so there it adds little.
+
+    The words also depend on the code that picks them and on its word lists, so the store names each
+    of those files with the same four numbers, and one difference means a full read. So does a store
+    that is missing, damaged, or written by another copy of this script.
+    """
+    VERSION = 1
+    SETTLED = 2.0                 # seconds; the coarsest file clock in use (FAT) ticks every 2
+
+    def __init__(self, path):
+        self.path = pathlib.Path(path)
+        self.here = str(pathlib.Path(__file__).resolve().parent)
+        self.signs = {}           # path -> signature, taken once per run
+        self.code = {}            # code and word lists -> signature
+        self.old = self._load()   # key -> [signature, {fact: value}]
+        self.kept = {}            # the same, for what this run used
+        self.dirty = not self.old
+
+    # -- signatures
+
+    @staticmethod
+    def _stat(path):
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+
+    def _sign(self, path):
+        """(signature or None, may it be kept). Taken BEFORE the file is read."""
+        key = str(path)
+        if key not in self.signs:
+            sig = self._stat(key)
+            self.signs[key] = (sig, sig is not None
+                               and sig[1] < (time.time() - self.SETTLED) * 1e9)
+        return self.signs[key]
+
+    def _code_files(self):
+        """The files the harvested words depend on besides the harvested file itself."""
+        found = {os.path.join(self.here, n) for n in (
+            "route.py", "facets_vocabulary.json", "knowledge_subjects.json",
+            # imported only when present, so their arrival must count as a change
+            "facets.py", "knowledge_pages.py", "training_header.py", "file_script.py")}
+        for m in list(sys.modules.values()):
+            f = getattr(m, "__file__", None)
+            if f and os.path.realpath(f).startswith(self.here + os.sep):
+                found.add(os.path.realpath(f))
+        return found
+
+    # -- the file
+
+    def _load(self):
+        try:
+            head, body = self.path.read_bytes().split(b"\n", 1)
+            if head.decode("ascii") != hashlib.sha256(body).hexdigest():
+                return {}
+            data = json.loads(body)
+            if data["version"] != self.VERSION or data["python"] != sys.version \
+                    or data["here"] != self.here:
+                return {}
+            if any(self._stat(f) != sig for f, sig in data["code"].items()):
+                return {}
+            self.code = data["code"]
+            return data["files"]
+        except Exception:                    # any fault in the store means a full read
+            return {}
+
+    def save(self):
+        """Write what this run used, when it differs from what was read. Never raises."""
+        if not self.kept or not (self.dirty or self.kept.keys() != self.old.keys()):
+            return
+        for f in self._code_files():
+            sig = self._stat(f)
+            if f in self.code and self.code[f] != sig:
+                return                       # the code changed while it ran
+            if sig is not None and sig[1] >= (_STARTED - self.SETTLED) * 1e9:
+                return                       # it may have changed after it was loaded
+            self.code[f] = sig
+        body = json.dumps({"version": self.VERSION, "python": sys.version, "here": self.here,
+                           "code": self.code, "files": self.kept},
+                          ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+        # Several sessions start at once: each writes its own temporary file and renames it, so a
+        # reader sees a whole store. The last one wins, and each was right when it was written.
+        tmp = self.path.with_name("%s.%d.tmp" % (self.path.name, os.getpid()))
+        try:
+            self.path.parent.mkdir(exist_ok=True)
+            tmp.write_bytes(hashlib.sha256(body).hexdigest().encode("ascii") + b"\n" + body)
+            os.replace(tmp, self.path)
+        except OSError:                      # Windows refuses while another session reads it
+            pass
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    # -- facts
+
+    def remember(self, path, fact, compute, files=None):
+        """`compute()`, or the value it gave when the file was as it is now.
+
+        `files` names what the value was read from when that is not `path` itself."""
+        key = str(path)
+        if files is None:
+            files = [key]
+            sig, settled = self._sign(key)
+        else:
+            signs = [self._sign(f) for f in files]
+            sig = hashlib.sha256(repr([(os.path.basename(f), s[0])
+                                       for f, s in zip(files, signs)]).encode("utf-8")).hexdigest()
+            settled = all(s[1] for s in signs)
+        mine = self.kept.get(key)
+        if mine and mine[0] == sig and fact in mine[1]:
+            return mine[1][fact]
+        old = self.old.get(key)
+        if settled and old and old[0] == sig and fact in old[1]:
+            value = old[1][fact]
+        else:
+            # Held open so that no program can lock a file between this check and the read. A
+            # reader here answers "" for a file it cannot open, and that must not be kept.
+            handles = []
+            try:
+                for f in files:
+                    handles.append(open(f, "rb"))
+            except OSError:
+                settled = False
+            try:
+                value = compute()
+            finally:
+                for h in handles:
+                    h.close()
+            if settled:
+                self.dirty = True
+        if settled:
+            if not mine or mine[0] != sig:
+                mine = self.kept[key] = [sig, {}]
+            mine[1][fact] = value
+        return value
+
+
+_STORE = None
+
+
+def _remember(path, fact, compute):
+    return compute() if _STORE is None else _STORE.remember(path, fact, compute)
+
+
+def use_store(path):
+    """Harvest through the store at `path` from here on. Only the command line turns it on: a program
+    that imports this module gets a full read, so a test that swaps a word list is not answered from
+    the store.
+
+    corpus.py opens the document library's files too, to decide which belong. Its two readers are
+    wrapped here; a copy of corpus.py without them (the public one) has nothing to wrap."""
+    global _STORE
+    import corpus
+    first = _STORE is None
+    _STORE = HarvestStore(path)
+    if not first:
+        return
+    if hasattr(corpus, "_library_origin"):
+        origin = corpus._library_origin
+        corpus._library_origin = lambda p: _remember(p, "origin", lambda: origin(p))
+    if hasattr(corpus, "_live_text_names"):
+        live_names = corpus._live_text_names
+        seen = {}
+
+        def remembered_live_names(d):
+            # The answer depends on every .md file directly in the folder and on nothing else.
+            key = str(d)
+            if key not in seen:
+                try:
+                    names = sorted(n for n in os.listdir(key) if n.endswith(".md"))
+                except OSError:
+                    return live_names(d)
+                seen[key] = set(_STORE.remember(
+                    key, "live", lambda: sorted(live_names(d)),
+                    files=[f for f in (os.path.join(key, n) for n in names) if os.path.isfile(f)]))
+            return seen[key]
+        corpus._live_text_names = remembered_live_names
+
+
+def save_store():
+    """Keep what this run harvested. Does nothing when no store is in use."""
+    if _STORE is not None:
+        _STORE.save()
+
+
 def harvest():
     """Every artifact across every covered store, as {path -> artifact}.
 
@@ -321,7 +579,7 @@ def harvest():
     stub_dir = MEM / "m"
     if stub_dir.is_dir():
         for sp in stub_dir.glob("*.md"):
-            tgt = _stub_target(_read(sp, 4000))
+            tgt = _remember(sp, "stub", lambda: _stub_target(_read(sp, 4000)))
             # fold only when the note exists; a stub to a missing note stays a hit with its hook
             if tgt and (MEM / tgt).exists():
                 stub_target[sp.resolve()] = tgt
@@ -341,19 +599,8 @@ def harvest():
     for p in by_kind.get("memory", []):
         if p.resolve() in stub_target:
             continue  # folded into its note (see POINTER STUBS above)
-        whole = _read(p)
-        t = whole[:PROSE_CAP["memory"]]
-        add("memory", p, [
-            (3, p.stem.replace("_", " ").replace("-", " ")),
-            (2, _fm_field(t, "description")),
-            (2, _fm_field(t, "name").replace("-", " ")),
-            (3, declared_tags(whole, p)),
-            (3, Inherited(_subject_aliases(t))),
-            (3, " ".join(CANONICAL_RE.findall(t))),
-            (2, _facet_aliases(t)),
-            (1, " ".join(re.findall(r"^#{1,3}\s+(.+)$", t, re.M)[:6])),
-            (2, " ".join(hooks.get(p.name, []))),
-        ], canonical=_canon(t), extra=_declared_extras(whole, p))
+        _add_file(add, "memory", p)
+        add("memory", p, [(2, " ".join(hooks.get(p.name, [])))])
 
     m2 = MEM / "Memory2.md"
     if m2.exists():
@@ -363,52 +610,21 @@ def harvest():
                 add("memory", MEM / lm.group(2), [(3, lm.group(1)), (2, lm.group(3))])
 
     for p in by_kind.get("script", []):
-        whole = _read(p)
-        t = whole[:PROSE_CAP["script"]]
-        add("script", p, [
-            (3, p.stem.replace("_", " ")),
-            (2, " ".join(t.split("\n")[:6])),
-            (3, declared_tags(whole, p)),
-            (3, Inherited(_subject_aliases(t))),
-            (2, _facet_aliases(t)),
-        ], canonical=_canon(t), extra=_declared_extras(whole, p))
+        _add_file(add, "script", p)
 
     for kind in ("doc", "repo"):
         for p in by_kind.get(kind, []):
-            whole = _read(p)
-            t = whole[:PROSE_CAP[kind]]
-            add(kind, p, [
-                (3, p.stem.replace("-", " ").replace("_", " ")),
-                (1, " ".join(re.findall(r"^#{1,2}\s+(.+)$", t, re.M)[:4])),
-                (3, declared_tags(whole, p)),
-                (3, Inherited(_subject_aliases(t))),
-                (2, _facet_aliases(t)),
-                (1, t.split("\n\n")[1][:200] if "\n\n" in t else ""),
-            ], canonical=_canon(t), extra=_declared_extras(whole, p))
+            _add_file(add, kind, p)
 
     seen = set()
     for p in by_kind.get("skill", []):
         if p.parent.name in seen:
             continue
         seen.add(p.parent.name)
-        whole = _read(p)
-        t = whole[:PROSE_CAP["skill"]]
-        add("skill", p, [
-            (3, p.parent.name.replace("-", " ")),
-            (2, _fm_field(t, "description")),
-            (3, declared_tags(whole, p)),
-            (3, Inherited(_subject_aliases(t))),
-            (2, _facet_aliases(t)),
-        ], canonical=_canon(t), extra=_declared_extras(whole, p))
+        _add_file(add, "skill", p)
 
     for p in by_kind.get("task", []):
-        whole = _read(p)
-        t = whole[:PROSE_CAP["task"]]
-        add("task", p, [
-            (3, p.parent.name.replace("-", " ")),
-            (2, _fm_field(t, "description")),
-            (1, t),
-        ], canonical=_canon(t))
+        _add_file(add, "task", p)
 
     # word index per artifact: {stemmed word -> max signal weight}
     for a in arts.values():
@@ -421,6 +637,12 @@ def index_words(a):
     Inherited) and `name_stems` on one artifact."""
     wmap, own = {}, set()
     for w, text in a["signals"]:
+        if isinstance(text, Indexed):       # one file's words, already counted (HarvestStore)
+            for s, weight in text.words.items():
+                if wmap.get(s, 0) < weight:
+                    wmap[s] = weight
+            own.update(text.own)
+            continue
         for word in WORD_RE.findall((text or "").lower()):
             s = stem(word)
             if wmap.get(s, 0) < w:
@@ -497,6 +719,12 @@ def _drifted_skills():
 _DRIFT = None
 
 
+def _shown(path):
+    """A path as the output names it: relative to the workspace, or `memory/...`. With a literal
+    backslash here, every path stayed absolute off Windows and the 62-character column cut it."""
+    return str(path).replace(str(WS) + os.sep, "").replace(str(MEM) + os.sep, "memory" + os.sep)
+
+
 def _row(sc, a):
     global _DRIFT
     if _DRIFT is None:
@@ -505,7 +733,7 @@ def _row(sc, a):
         age = dt.date.fromtimestamp(a["path"].stat().st_mtime).isoformat()
     except OSError:
         age = "?"
-    short = str(a["path"]).replace(str(WS) + "\\", "").replace(str(MEM) + "\\", "memory\\")
+    short = _shown(a["path"])
     warn = ""
     if a["kind"] == "skill" and a["path"].parent.name in _DRIFT:
         warn = "  ⛔ DRIFTED - the CACHE copy is what loads, and it differs. Fix: tool_drift.py --sync"
@@ -999,7 +1227,7 @@ def _older_lines(older):
     """
     out = []
     for _sc, a, created, src, tier in older:
-        p = str(a["path"]).replace(str(WS) + "\\", "").replace(str(MEM) + "\\", "memory\\")
+        p = _shown(a["path"])
         out.append("       %-5s %-52s created %s (%s)" % (tier, p, created, src))
     return out
 
@@ -1024,7 +1252,7 @@ def cmd_receipts(_args):
 
     bad, unusable = [], []
     for rec in sorted(holders, key=lambda r: str(r["path"])):
-        short = str(rec["path"]).replace(str(WS) + "\\", "").replace(str(MEM) + "\\", "memory\\")
+        short = _shown(rec["path"])
         try:
             older = _recheck(rec, arts)
         except Exception as e:
@@ -1222,4 +1450,8 @@ def _log_ask(terms, rc):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if not os.environ.get("ROUTE_FULL_READ"):
+        use_store(WS / ".shared" / "scripts" / "__pycache__" / "route-harvest.json")
+    _rc = main()
+    save_store()
+    sys.exit(_rc)
